@@ -1,11 +1,11 @@
-import { getInstrument } from '../types/markets';
+import { getInstrument } from '../types/markets.ts';
 import type {
   CandleTiming,
   IndicatorSnapshot,
   ScoreCriterion,
   ScoreResult,
   Timeframe,
-} from '../types/trading';
+} from '../types/trading.ts';
 
 export type SignalVerdictType = 'UP' | 'DOWN' | 'NEUTRAL';
 

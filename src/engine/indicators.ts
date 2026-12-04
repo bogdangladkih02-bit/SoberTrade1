@@ -4,7 +4,7 @@ import type {
   IndicatorConfig,
   ScoreCriterion,
   ScoreResult,
-} from '../types/trading';
+} from '../types/trading.ts';
 
 export const DEFAULT_INDICATOR_CONFIG: IndicatorConfig = {
   emaFast: 9,
