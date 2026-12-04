@@ -996,9 +996,12 @@ interface IdealBroadcastState {
   lastSentBySymbol: Record<string, { dir: 'BUY' | 'SELL'; sentAt: number }>;
 }
 
+type BestPickScope = 'all' | 'custom' | MarketCategory;
+
 interface TgUserCalcState {
   input: BalanceCalcInput;
   network: FeedSource;
+  bestScope: BestPickScope;
   watch: {
     enabled: boolean;
     symbol: string;
@@ -1013,6 +1016,17 @@ const TG_STATE_FILE = path.resolve(__dirname, 'tg-state.json');
 const tgChatStates = new Map<string, TgUserCalcState>();
 let saveTgStateTimer: ReturnType<typeof setTimeout> | null = null;
 
+function isValidBestScope(val: unknown): val is BestPickScope {
+  return (
+    val === 'all' ||
+    val === 'custom' ||
+    val === 'crypto' ||
+    val === 'fx' ||
+    val === 'commodities' ||
+    val === 'stocks'
+  );
+}
+
 function createDefaultTgState(): TgUserCalcState {
   return {
     input: {
@@ -1024,6 +1038,7 @@ function createDefaultTgState(): TgUserCalcState {
       takeProfitPct: 4,
     },
     network: 'spot',
+    bestScope: 'all',
     watch: {
       enabled: false,
       symbol: 'BTC/USDT',
@@ -1092,6 +1107,7 @@ function loadTgChatStates() {
           saved.network === 'bybit' || saved.network === 'testnet' || saved.network === 'spot'
             ? saved.network
             : def.network,
+        bestScope: isValidBestScope(saved.bestScope) ? saved.bestScope : def.bestScope,
         watch: {
           enabled: Boolean(saved.watch?.enabled),
           symbol: wSym,
@@ -1535,6 +1551,40 @@ function buildAnalysisInlineKeyboard(
   };
 }
 
+function resolveScopeSymbols(st: TgUserCalcState, scopeOverride?: BestPickScope): string[] {
+  const scope = scopeOverride ?? st.bestScope ?? 'all';
+  if (scope === 'all') return ALL_MARKET_SYMBOLS;
+  if (scope === 'custom') {
+    return st.idealBroadcast.symbols.length > 0 ? st.idealBroadcast.symbols : ALL_MARKET_SYMBOLS;
+  }
+  return getInstrumentsByCategory(scope).map((i) => i.symbol);
+}
+
+function formatScopeLabel(scope: BestPickScope, customCount: number): string {
+  switch (scope) {
+    case 'crypto':
+      return `🪙 Криптовалюты (${getInstrumentsByCategory('crypto').length})`;
+    case 'fx':
+      return `💱 Валютные пары (${getInstrumentsByCategory('fx').length})`;
+    case 'commodities':
+      return `🛢️ Металлы и сырьё (${getInstrumentsByCategory('commodities').length})`;
+    case 'stocks':
+      return `📈 Акции и ETF (${getInstrumentsByCategory('stocks').length})`;
+    case 'custom':
+      return customCount > 0
+        ? `⚙️ Вручную выбранные (${customCount})`
+        : `🌐 Все (ручной список пуст → все ${ALL_MARKET_SYMBOLS.length})`;
+    default:
+      return `🌐 Все категории (${ALL_MARKET_SYMBOLS.length})`;
+  }
+}
+
+function formatNetworkLabel(net: FeedSource): string {
+  if (net === 'bybit') return 'Bybit';
+  if (net === 'testnet') return 'Binance Testnet';
+  return 'Binance Spot';
+}
+
 function buildMainMenuKeyboard() {
   return {
     inline_keyboard: [
@@ -1551,7 +1601,7 @@ function buildMainMenuKeyboard() {
       ],
       [
         { text: '🛢️ Сырьё и металлы', callback_data: 'cat:commodities' },
-        { text: '📈 Акции (Bybit)', callback_data: 'cat:stocks' },
+        { text: '📈 Акции и ETF', callback_data: 'cat:stocks' },
       ],
       [
         { text: 'BTC · 1m', callback_data: 'ana:BTC/USDT:1m' },
@@ -1559,10 +1609,83 @@ function buildMainMenuKeyboard() {
         { text: 'EUR/USD · 15m', callback_data: 'ana:EUR/USD:15m' },
       ],
       [
-        { text: '🧮 Калькулятор баланса', callback_data: 'menu:calc' },
+        { text: '🧮 Калькулятор', callback_data: 'menu:calc' },
+        { text: '⚙️ Настройки', callback_data: 'menu:settings' },
       ],
     ],
   };
+}
+
+function buildSettingsView(chatId: string) {
+  const st = getTgChatState(chatId);
+  const ib = st.idealBroadcast;
+  const scope = st.bestScope ?? 'all';
+  const customCount = ib.symbols.length;
+
+  const nCrypto = getInstrumentsByCategory('crypto').length;
+  const nFx = getInstrumentsByCategory('fx').length;
+  const nComm = getInstrumentsByCategory('commodities').length;
+  const nStocks = getInstrumentsByCategory('stocks').length;
+
+  const markScope = (target: BestPickScope, label: string) =>
+    scope === target ? `[${label}]` : label;
+
+  const text =
+    `<b>⚙️ Настройки Sober Trade</b>\n\n` +
+    `🎯 <b>Категория автовыбора:</b> ${escapeTgHtml(formatScopeLabel(scope, customCount))}\n` +
+    `⏱️ <b>Таймфрейм по умолчанию:</b> ${escapeTgHtml(ib.timeframe)}\n` +
+    `📡 <b>Фильтр силы сигнала:</b> от ${ib.minScore}/9\n` +
+    `🏦 <b>Источник крипто-котировок:</b> ${escapeTgHtml(formatNetworkLabel(st.network))}\n` +
+    `📋 <b>Ручной список пар:</b> ${customCount} из ${ALL_MARKET_SYMBOLS.length}\n\n` +
+    `<i>Выберите категорию ниже — «🎯 Автовыбор лучшей сделки» будет искать только в ней (или по всем сразу):</i>`;
+
+  const rowTf1: Timeframe[] = ['1m', '5m', '15m', '30m'];
+  const rowTf2: Timeframe[] = ['1h', '4h', '1d'];
+
+  const reply_markup = {
+    inline_keyboard: [
+      [
+        { text: markScope('all', `🌐 Все (${ALL_MARKET_SYMBOLS.length})`), callback_data: 'set:scope:all' },
+        { text: markScope('custom', `⚙️ Свои (${customCount})`), callback_data: 'set:scope:custom' },
+      ],
+      [
+        { text: markScope('crypto', `🪙 Крипта (${nCrypto})`), callback_data: 'set:scope:crypto' },
+        { text: markScope('fx', `💱 Валюты (${nFx})`), callback_data: 'set:scope:fx' },
+      ],
+      [
+        { text: markScope('commodities', `🛢️ Сырьё (${nComm})`), callback_data: 'set:scope:commodities' },
+        { text: markScope('stocks', `📈 Акции (${nStocks})`), callback_data: 'set:scope:stocks' },
+      ],
+      rowTf1.map((tf) => ({
+        text: tf === ib.timeframe ? `[${tf}]` : tf,
+        callback_data: `set:tf:${tf}`,
+      })),
+      rowTf2.map((tf) => ({
+        text: tf === ib.timeframe ? `[${tf}]` : tf,
+        callback_data: `set:tf:${tf}`,
+      })),
+      [
+        { text: st.network === 'spot' ? '[Binance Spot]' : 'Binance Spot', callback_data: 'set:net:spot' },
+        { text: st.network === 'bybit' ? '[Bybit]' : 'Bybit', callback_data: 'set:net:bybit' },
+        { text: st.network === 'testnet' ? '[Testnet]' : 'Testnet', callback_data: 'set:net:testnet' },
+      ],
+      [4, 5, 6].map((lvl) => ({
+        text: lvl === ib.minScore ? `[Сила ${lvl}+/9]` : `Сила ${lvl}+/9`,
+        callback_data: `set:min:${lvl}`,
+      })),
+      [
+        { text: '🎯 Запустить автовыбор', callback_data: 'menu:best' },
+        { text: '⚙️ Выбрать пары', callback_data: 'idl:pairs' },
+      ],
+      [
+        { text: '📡 Рассылка', callback_data: 'menu:ideal' },
+        { text: '🧮 Калькулятор', callback_data: 'menu:calc' },
+        { text: '⬅️ Меню', callback_data: 'menu:home' },
+      ],
+    ],
+  };
+
+  return { text, reply_markup };
 }
 
 function buildIdealBroadcastView(chatId: string) {
@@ -1761,7 +1884,7 @@ function buildPairsKeyboard() {
 
 function buildCategoryKeyboard(category: MarketCategory) {
   const items = getInstrumentsByCategory(category);
-  const cols = category === 'fx' || category === 'commodities' ? 2 : 3;
+  const cols = category === 'crypto' ? 3 : 2;
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
   for (let i = 0; i < items.length; i += cols) {
     rows.push(
@@ -2196,12 +2319,17 @@ function startTelegramBotPoller() {
   const handleBestSetupRequest = async (
     chatId: string,
     messageId: number | undefined,
-    tf?: Timeframe
+    tf?: Timeframe,
+    scopeOverride?: BestPickScope
   ) => {
     const st = getTgChatState(chatId);
     const activeTf = tf ?? st.idealBroadcast.timeframe ?? '15m';
-    const selectedSyms =
-      st.idealBroadcast.symbols.length > 0 ? st.idealBroadcast.symbols : ALL_MARKET_SYMBOLS;
+    const activeScope: BestPickScope = scopeOverride ?? st.bestScope ?? 'all';
+    const selectedSyms = resolveScopeSymbols(st, activeScope);
+    const scopeLabel = formatScopeLabel(activeScope, st.idealBroadcast.symbols.length);
+    const markBestCat = (target: BestPickScope, label: string) =>
+      activeScope === target ? `[${label}]` : label;
+
     try {
       const { winner, topPicks, scannedCount } = await evaluateIdealMarketSetups(
         activeTf,
@@ -2227,11 +2355,12 @@ function startTelegramBotPoller() {
 
       const body =
         `🏆 <b>АВТОВЫБОР ИДЕАЛЬНОЙ СДЕЛКИ</b>\n` +
-        `<i>Проверено выбранных активов: ${scannedCount} · Статус: ${escapeTgHtml(
+        `📂 <b>Область:</b> ${escapeTgHtml(scopeLabel)}\n` +
+        `<i>Проверено: ${scannedCount} · Статус: ${escapeTgHtml(
           bestPick.qualityLabel
         )} (${dirLabel})</i>\n\n` +
         `${formatted.telegramText}\n\n` +
-        `📋 <b>Топ-3 из выбранных (${escapeTgHtml(activeTf)}):</b>\n${othersLine}\n\n` +
+        `📋 <b>Топ-3 (${escapeTgHtml(activeTf)}):</b>\n${othersLine}\n\n` +
         `<i>Источник: ${escapeTgHtml(sourceNote)} (${closedCandles.length} закр. свечей)</i>`;
 
       const altButtons = topPicks.slice(1).map((p) => ({
@@ -2249,12 +2378,19 @@ function startTelegramBotPoller() {
         { text: '1h', callback_data: `ana:${bestPick.symbol}:1h` },
       ]);
       keyboard.push([
-        { text: '📡 Рассылка', callback_data: 'menu:ideal' },
-        { text: `⚙️ Пары (${selectedSyms.length})`, callback_data: 'idl:pairs' },
+        { text: markBestCat('all', '🌐 Все'), callback_data: 'best:cat:all' },
+        { text: markBestCat('crypto', '🪙 Крипта'), callback_data: 'best:cat:crypto' },
+        { text: markBestCat('fx', '💱 Валюты'), callback_data: 'best:cat:fx' },
       ]);
       keyboard.push([
-        { text: '🔄 Новый автовыбор', callback_data: 'menu:best' },
-        { text: '📂 Категории', callback_data: 'menu:pairs' },
+        { text: markBestCat('commodities', '🛢️ Сырьё'), callback_data: 'best:cat:commodities' },
+        { text: markBestCat('stocks', '📈 Акции'), callback_data: 'best:cat:stocks' },
+        { text: markBestCat('custom', '⚙️ Свои'), callback_data: 'best:cat:custom' },
+      ]);
+      keyboard.push([
+        { text: '🔄 Обновить', callback_data: 'menu:best' },
+        { text: '📡 Рассылка', callback_data: 'menu:ideal' },
+        { text: '⚙️ Настройки', callback_data: 'menu:settings' },
       ]);
 
       await sendOrEdit(chatId, messageId, body, { inline_keyboard: keyboard });
@@ -2324,8 +2460,8 @@ function startTelegramBotPoller() {
           chat_id: chatId,
           text:
             `<b>Sober Trade · Аналитика Binance, Bybit и Yahoo Finance</b>\n\n` +
-            `Выберите категорию активов для анализа, включите <b>📡 Рассылку идеальных сделок</b> по выбранным парам или нажмите «Автовыбор лучшей сделки».\n\n` +
-            `<i>Команды: /ideal (рассылка), /pairs (выбор пар), /best (лучшая сейчас), либо просто BTC 1m, EURUSD 5m, XAU 15m.</i>`,
+            `Выберите категорию активов для анализа, включите <b>📡 Рассылку идеальных сделок</b> или настройте категорию для <b>🎯 Автовыбора</b> в <b>⚙️ Настройках</b>.\n\n` +
+            `<i>Команды: /settings (настройки), /ideal (рассылка), /pairs (выбор пар), /best (лучшая сейчас), либо просто BTC 1m, EURUSD 5m, XAU 15m.</i>`,
           parse_mode: 'HTML',
           reply_markup: buildMainMenuKeyboard(),
         });
@@ -2357,6 +2493,17 @@ function startTelegramBotPoller() {
 
       if (lower === '/best' || lower === 'автовыбор' || lower === 'лучшая') {
         await handleBestSetupRequest(chatId, undefined);
+        return;
+      }
+
+      if (lower === '/settings' || lower === 'настройки') {
+        const view = buildSettingsView(chatId);
+        await tgApiCall(token, 'sendMessage', {
+          chat_id: chatId,
+          text: view.text,
+          parse_mode: 'HTML',
+          reply_markup: view.reply_markup,
+        });
         return;
       }
 
@@ -2446,8 +2593,8 @@ function startTelegramBotPoller() {
       // Immediately acknowledge button press in Telegram so UI never spins
       const toastText = data.startsWith('ana:')
         ? `Загружаю свечи ${data.split(':')[1]} (${data.split(':')[2]})...`
-        : data === 'menu:best' || data === 'idl:now'
-        ? 'Ищу идеальную сделку по выбранным парам...'
+        : data === 'menu:best' || data === 'idl:now' || data.startsWith('best:cat:')
+        ? 'Ищу идеальную сделку...'
         : data.startsWith('watch:on:')
         ? 'Автопрогноз до ближайшей минуты входа включён!'
         : data === 'watch:off'
@@ -2464,11 +2611,60 @@ function startTelegramBotPoller() {
         await sendOrEdit(
           chatId,
           messageId,
-          `<b>Sober Trade · Главное меню</b>\n\nВыберите категорию активов, запустите поиск или включите рассылку идеальных сделок по выбранным парам.`,
+          `<b>Sober Trade · Главное меню</b>\n\nВыберите категорию активов, запустите поиск или откройте ⚙️ Настройки.`,
           buildMainMenuKeyboard()
         );
       } else if (data === 'menu:best') {
         await handleBestSetupRequest(chatId, messageId);
+      } else if (data.startsWith('best:cat:')) {
+        const scopeRaw = data.slice(9);
+        if (isValidBestScope(scopeRaw)) {
+          const st = getTgChatState(chatId);
+          st.bestScope = scopeRaw;
+          scheduleSaveTgChatStates();
+          await handleBestSetupRequest(chatId, messageId, undefined, scopeRaw);
+        }
+      } else if (data === 'menu:settings') {
+        const view = buildSettingsView(chatId);
+        await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+      } else if (data.startsWith('set:scope:')) {
+        const scopeRaw = data.slice(10);
+        if (isValidBestScope(scopeRaw)) {
+          const st = getTgChatState(chatId);
+          st.bestScope = scopeRaw;
+          scheduleSaveTgChatStates();
+          const view = buildSettingsView(chatId);
+          await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+        }
+      } else if (data.startsWith('set:tf:')) {
+        const tf = data.slice(7) as Timeframe;
+        if (ALLOWED_TIMEFRAMES.has(tf)) {
+          const st = getTgChatState(chatId);
+          st.idealBroadcast.timeframe = tf;
+          st.idealBroadcast.lastScanKey = 0;
+          st.idealBroadcast.lastSentBySymbol = {};
+          scheduleSaveTgChatStates();
+          const view = buildSettingsView(chatId);
+          await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+        }
+      } else if (data.startsWith('set:net:')) {
+        const net = data.slice(8) as FeedSource;
+        if (net === 'spot' || net === 'bybit' || net === 'testnet') {
+          const st = getTgChatState(chatId);
+          st.network = net;
+          scheduleSaveTgChatStates();
+          const view = buildSettingsView(chatId);
+          await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+        }
+      } else if (data.startsWith('set:min:')) {
+        const lvl = Number(data.slice(8));
+        if (lvl === 4 || lvl === 5 || lvl === 6) {
+          const st = getTgChatState(chatId);
+          st.idealBroadcast.minScore = lvl;
+          scheduleSaveTgChatStates();
+          const view = buildSettingsView(chatId);
+          await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+        }
       } else if (data === 'menu:ideal') {
         const view = buildIdealBroadcastView(chatId);
         await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
