@@ -950,6 +950,15 @@ const bot = new BotRuntime();
 
 const TG_TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '30m', '1h', '4h', '1d'];
 
+interface IdealBroadcastState {
+  enabled: boolean;
+  timeframe: Timeframe;
+  minScore: number;
+  symbols: string[];
+  lastScanKey: number;
+  lastSentBySymbol: Record<string, { dir: 'BUY' | 'SELL'; sentAt: number }>;
+}
+
 interface TgUserCalcState {
   input: BalanceCalcInput;
   network: FeedSource;
@@ -959,31 +968,123 @@ interface TgUserCalcState {
     timeframe: Timeframe;
     lastNotifiedTargetTs: number;
   };
+  idealBroadcast: IdealBroadcastState;
 }
 
+const ALL_MARKET_SYMBOLS = MARKET_INSTRUMENTS.map((i) => i.symbol);
+const TG_STATE_FILE = path.resolve(__dirname, 'tg-state.json');
 const tgChatStates = new Map<string, TgUserCalcState>();
+let saveTgStateTimer: ReturnType<typeof setTimeout> | null = null;
+
+function createDefaultTgState(): TgUserCalcState {
+  return {
+    input: {
+      balance: 1000,
+      workingSharePct: 60,
+      maxTrades: 3,
+      riskPct: 2,
+      stopLossPct: 2,
+      takeProfitPct: 4,
+    },
+    network: 'spot',
+    watch: {
+      enabled: false,
+      symbol: 'BTC/USDT',
+      timeframe: '1m',
+      lastNotifiedTargetTs: 0,
+    },
+    idealBroadcast: {
+      enabled: false,
+      timeframe: '5m',
+      minScore: 5,
+      symbols: [...ALL_MARKET_SYMBOLS],
+      lastScanKey: 0,
+      lastSentBySymbol: {},
+    },
+  };
+}
+
+function scheduleSaveTgChatStates() {
+  if (saveTgStateTimer) clearTimeout(saveTgStateTimer);
+  saveTgStateTimer = setTimeout(() => {
+    try {
+      const serializable: Record<string, TgUserCalcState> = {};
+      for (const [k, v] of tgChatStates.entries()) {
+        serializable[k] = v;
+      }
+      fs.writeFileSync(TG_STATE_FILE, JSON.stringify(serializable, null, 2), 'utf8');
+    } catch {
+      // Ignore write failures on read-only filesystems
+    }
+  }, 250);
+}
+
+function loadTgChatStates() {
+  try {
+    if (!fs.existsSync(TG_STATE_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(TG_STATE_FILE, 'utf8')) as Record<
+      string,
+      Partial<TgUserCalcState>
+    >;
+    if (!raw || typeof raw !== 'object') return;
+    for (const [chatId, saved] of Object.entries(raw)) {
+      if (!saved || typeof saved !== 'object') continue;
+      const def = createDefaultTgState();
+      const ib = saved.idealBroadcast;
+      const savedSyms = Array.isArray(ib?.symbols)
+        ? ib.symbols.filter((s): s is string => ALLOWED_SYMBOLS.has(s))
+        : def.idealBroadcast.symbols;
+      const ibTf =
+        ib?.timeframe && ALLOWED_TIMEFRAMES.has(ib.timeframe)
+          ? ib.timeframe
+          : def.idealBroadcast.timeframe;
+      const minScore =
+        typeof ib?.minScore === 'number' && [4, 5, 6].includes(ib.minScore) ? ib.minScore : 5;
+      const wTf =
+        saved.watch?.timeframe && ALLOWED_TIMEFRAMES.has(saved.watch.timeframe)
+          ? saved.watch.timeframe
+          : def.watch.timeframe;
+      const wSym =
+        saved.watch?.symbol && ALLOWED_SYMBOLS.has(saved.watch.symbol)
+          ? saved.watch.symbol
+          : def.watch.symbol;
+
+      tgChatStates.set(chatId, {
+        input: { ...def.input, ...(saved.input ?? {}) },
+        network:
+          saved.network === 'bybit' || saved.network === 'testnet' || saved.network === 'spot'
+            ? saved.network
+            : def.network,
+        watch: {
+          enabled: Boolean(saved.watch?.enabled),
+          symbol: wSym,
+          timeframe: wTf,
+          lastNotifiedTargetTs: Number(saved.watch?.lastNotifiedTargetTs ?? 0) || 0,
+        },
+        idealBroadcast: {
+          enabled: Boolean(ib?.enabled),
+          timeframe: ibTf,
+          minScore,
+          symbols: savedSyms,
+          lastScanKey: 0,
+          lastSentBySymbol:
+            ib?.lastSentBySymbol && typeof ib.lastSentBySymbol === 'object'
+              ? ib.lastSentBySymbol
+              : {},
+        },
+      });
+    }
+  } catch {
+    // Ignore corrupt state file
+  }
+}
+
+loadTgChatStates();
 
 function getTgChatState(chatId: string): TgUserCalcState {
   let st = tgChatStates.get(chatId);
   if (!st) {
-    st = {
-      input: {
-        balance: 1000,
-        workingSharePct: 60,
-        maxTrades: 3,
-        riskPct: 2,
-        stopLossPct: 2,
-        takeProfitPct: 4,
-      },
-      // Always default to real market quotes (Binance Spot / Bybit)
-      network: 'spot',
-      watch: {
-        enabled: false,
-        symbol: 'BTC/USDT',
-        timeframe: '1m',
-        lastNotifiedTargetTs: 0,
-      },
-    };
+    st = createDefaultTgState();
     tgChatStates.set(chatId, st);
   }
   return st;
@@ -1151,80 +1252,119 @@ async function analyzePairForOutput(
   return { market, closedCandles, enriched, score, indicators, candleTiming, formatted };
 }
 
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>
+): Promise<Array<PromiseSettledResult<R>>> {
+  const results: Array<PromiseSettledResult<R>> = new Array(items.length);
+  let nextIdx = 0;
+  const worker = async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx++;
+      try {
+        const value = await fn(items[idx]);
+        results[idx] = { status: 'fulfilled', value };
+      } catch (reason) {
+        results[idx] = { status: 'rejected', reason };
+      }
+    }
+  };
+  const workers = Array.from({ length: Math.min(concurrency, Math.max(1, items.length)) }, () =>
+    worker()
+  );
+  await Promise.all(workers);
+  return results;
+}
+
 async function evaluateIdealMarketSetups(
   timeframe: Timeframe,
-  feed: FeedSource
+  feed: FeedSource,
+  allowedSymbols?: string[] | Set<string>,
+  stopLossPct = bot.config.stopLossPct,
+  takeProfitPct = bot.config.takeProfitPct
 ) {
-  const results = await Promise.allSettled(
-    MARKET_INSTRUMENTS.map(async (inst) => {
-      const analysis = await analyzePairForOutput(
-        inst.symbol,
-        timeframe,
-        feed,
-        bot.config.stopLossPct,
-        bot.config.takeProfitPct
-      );
-      const { score, indicators, market, candleTiming } = analysis;
-      const direction = score.buy >= score.sell ? ('BUY' as const) : ('SELL' as const);
-      const activeScore = direction === 'BUY' ? score.buy : score.sell;
-      const opposingScore = direction === 'BUY' ? score.sell : score.buy;
+  const filterSet =
+    allowedSymbols instanceof Set
+      ? allowedSymbols
+      : Array.isArray(allowedSymbols) && allowedSymbols.length > 0
+      ? new Set(allowedSymbols)
+      : null;
 
-      let qualityScore = activeScore * 10 - opposingScore * 14;
-      const rsi = indicators.rsi14;
-      if (rsi !== null) {
-        if (direction === 'BUY') {
-          if (rsi >= 35 && rsi <= 64) qualityScore += 8;
-          else if (rsi > 70) qualityScore -= 15;
-        } else {
-          if (rsi >= 36 && rsi <= 65) qualityScore += 8;
-          else if (rsi < 30) qualityScore -= 15;
-        }
+  const targetInstruments = filterSet
+    ? MARKET_INSTRUMENTS.filter((inst) => filterSet.has(inst.symbol))
+    : MARKET_INSTRUMENTS;
+
+  const scanList = targetInstruments.length > 0 ? targetInstruments : MARKET_INSTRUMENTS;
+
+  const results = await mapWithConcurrency(scanList, 10, async (inst) => {
+    const analysis = await analyzePairForOutput(
+      inst.symbol,
+      timeframe,
+      feed,
+      stopLossPct,
+      takeProfitPct
+    );
+    const { score, indicators, market, candleTiming } = analysis;
+    const direction = score.buy >= score.sell ? ('BUY' as const) : ('SELL' as const);
+    const activeScore = direction === 'BUY' ? score.buy : score.sell;
+    const opposingScore = direction === 'BUY' ? score.sell : score.buy;
+
+    let qualityScore = activeScore * 10 - opposingScore * 14;
+    const rsi = indicators.rsi14;
+    if (rsi !== null) {
+      if (direction === 'BUY') {
+        if (rsi >= 35 && rsi <= 64) qualityScore += 8;
+        else if (rsi > 70) qualityScore -= 15;
+      } else {
+        if (rsi >= 36 && rsi <= 65) qualityScore += 8;
+        else if (rsi < 30) qualityScore -= 15;
       }
+    }
 
-      if (
-        indicators.ema9 !== null &&
-        indicators.ema21 !== null &&
-        indicators.macd !== null &&
-        indicators.macdSig !== null
-      ) {
-        const aligned =
-          direction === 'BUY'
-            ? indicators.ema9 > indicators.ema21 && indicators.macd > indicators.macdSig
-            : indicators.ema9 < indicators.ema21 && indicators.macd < indicators.macdSig;
-        if (aligned) qualityScore += 6;
-      }
+    if (
+      indicators.ema9 !== null &&
+      indicators.ema21 !== null &&
+      indicators.macd !== null &&
+      indicators.macdSig !== null
+    ) {
+      const aligned =
+        direction === 'BUY'
+          ? indicators.ema9 > indicators.ema21 && indicators.macd > indicators.macdSig
+          : indicators.ema9 < indicators.ema21 && indicators.macd < indicators.macdSig;
+      if (aligned) qualityScore += 6;
+    }
 
-      const qualityLabel =
-        activeScore >= 7 && opposingScore === 0
-          ? 'Идеальный сигнал'
-          : activeScore >= 6 && opposingScore <= 1
-          ? 'Сильный сигнал'
-          : activeScore >= 4
-          ? 'Уверенный перевес'
-          : 'Слабый перевес';
+    const qualityLabel =
+      activeScore >= 7 && opposingScore === 0
+        ? 'Идеальный сигнал'
+        : activeScore >= 6 && opposingScore <= 1
+        ? 'Сильный сигнал'
+        : activeScore >= 4
+        ? 'Уверенный перевес'
+        : 'Слабый перевес';
 
-      const pick: IdealTradePick = {
-        symbol: inst.symbol,
-        label: inst.label,
-        category: inst.category,
-        timeframe,
-        direction,
-        buyScore: score.buy,
-        sellScore: score.sell,
-        activeScore,
-        opposingScore,
-        qualityScore,
-        qualityLabel,
-        price: market.livePrice,
-        change24hPct: market.change24hPct,
-        rsi14: indicators.rsi14,
-        source: market.source,
-        candleTiming,
-      };
+    const pick: IdealTradePick = {
+      symbol: inst.symbol,
+      label: inst.label,
+      category: inst.category,
+      timeframe,
+      direction,
+      buyScore: score.buy,
+      sellScore: score.sell,
+      activeScore,
+      opposingScore,
+      qualityScore,
+      qualityLabel,
+      price: market.livePrice,
+      change24hPct: market.change24hPct,
+      rsi14: indicators.rsi14,
+      source: market.source,
+      candleTiming,
+    };
 
-      return { pick, analysis };
-    })
-  );
+    return { pick, analysis };
+  });
 
   const valid = results
     .filter(
@@ -1241,20 +1381,31 @@ async function evaluateIdealMarketSetups(
     throw new Error('Не удалось загрузить котировки ни по одному инструменту');
   }
 
+  const sortPool = (
+    list: Array<{
+      pick: IdealTradePick;
+      analysis: Awaited<ReturnType<typeof analyzePairForOutput>>;
+    }>
+  ) =>
+    list.sort((a, b) => {
+      if (b.pick.qualityScore !== a.pick.qualityScore) {
+        return b.pick.qualityScore - a.pick.qualityScore;
+      }
+      if (b.pick.activeScore !== a.pick.activeScore) {
+        return b.pick.activeScore - a.pick.activeScore;
+      }
+      return a.pick.opposingScore - b.pick.opposingScore;
+    });
+
+  sortPool(valid);
+
   const strong = valid.filter(
-    (v) => v.pick.activeScore >= 4 && v.pick.activeScore > v.pick.opposingScore
+    (v) =>
+      v.analysis.formatted.verdict !== 'NEUTRAL' &&
+      v.pick.activeScore >= 4 &&
+      v.pick.activeScore > v.pick.opposingScore
   );
   const pool = strong.length > 0 ? strong : valid;
-
-  pool.sort((a, b) => {
-    if (b.pick.qualityScore !== a.pick.qualityScore) {
-      return b.pick.qualityScore - a.pick.qualityScore;
-    }
-    if (b.pick.activeScore !== a.pick.activeScore) {
-      return b.pick.activeScore - a.pick.activeScore;
-    }
-    return a.pick.opposingScore - b.pick.opposingScore;
-  });
 
   const winner = pool[0];
   const topPicks = pool.slice(0, 3).map((item) => item.pick);
@@ -1262,6 +1413,7 @@ async function evaluateIdealMarketSetups(
   return {
     winner,
     topPicks,
+    valid,
     scannedCount: valid.length,
   };
 }
@@ -1353,6 +1505,10 @@ function buildMainMenuKeyboard() {
         { text: '🎯 Автовыбор лучшей сделки', callback_data: 'menu:best' },
       ],
       [
+        { text: '📡 Рассылка идеальных', callback_data: 'menu:ideal' },
+        { text: '⚙️ Выбрать пары', callback_data: 'idl:pairs' },
+      ],
+      [
         { text: '🪙 Крипта', callback_data: 'cat:crypto' },
         { text: '💱 Валюты', callback_data: 'cat:fx' },
       ],
@@ -1363,14 +1519,187 @@ function buildMainMenuKeyboard() {
       [
         { text: 'BTC · 1m', callback_data: 'ana:BTC/USDT:1m' },
         { text: 'XAU · 15m', callback_data: 'ana:XAU/USD:15m' },
-        { text: 'BRENT · 15m', callback_data: 'ana:BRENT:15m' },
+        { text: 'EUR/USD · 15m', callback_data: 'ana:EUR/USD:15m' },
       ],
       [
-        { text: 'EUR/USD · 15m', callback_data: 'ana:EUR/USD:15m' },
-        { text: '🧮 Калькулятор', callback_data: 'menu:calc' },
+        { text: '🧮 Калькулятор баланса', callback_data: 'menu:calc' },
       ],
     ],
   };
+}
+
+function buildIdealBroadcastView(chatId: string) {
+  const st = getTgChatState(chatId);
+  const ib = st.idealBroadcast;
+  const selectedCount = ib.symbols.length;
+  const totalCount = MARKET_INSTRUMENTS.length;
+  const statusText = ib.enabled ? '🟢 <b>Включена</b>' : '⚪ <b>Выключена</b>';
+  const thresholdLabel =
+    ib.minScore >= 6
+      ? '6+/9 (Только идеальные)'
+      : ib.minScore === 5
+      ? '5+/9 (Сильные и идеальные)'
+      : '4+/9 (Все уверенные)';
+
+  const previewList =
+    selectedCount === 0
+      ? '<i>Не выбрано ни одной пары</i>'
+      : selectedCount === totalCount
+      ? `<i>Все доступные инструменты (${totalCount} шт.)</i>`
+      : escapeTgHtml(
+          ib.symbols.slice(0, 10).join(', ') +
+            (selectedCount > 10 ? ` и ещё ${selectedCount - 10}` : '')
+        );
+
+  const cadenceNote = MINUTE_ALIGNED_TFS.has(ib.timeframe)
+    ? 'Проверка ~за 15 сек до ближайшей минуты входа. Повтор по одной и той же паре в ту же сторону ставится на паузу (без спама).'
+    : 'Проверка каждые 5 минут по выбранным активам, без повторного спама.';
+
+  const text =
+    `<b>📡 Рассылка идеальных сделок</b>\n\n` +
+    `📌 <b>Статус:</b> ${statusText}\n` +
+    `⏱️ <b>Таймфрейм:</b> ${escapeTgHtml(ib.timeframe)}\n` +
+    `🎯 <b>Фильтр силы:</b> ${escapeTgHtml(thresholdLabel)}\n` +
+    `📊 <b>Выбрано пар:</b> ${selectedCount} из ${totalCount}\n` +
+    `${previewList}\n\n` +
+    `<i>${escapeTgHtml(cadenceNote)}</i>`;
+
+  const rowTf1: Timeframe[] = ['1m', '5m', '15m', '30m'];
+  const rowTf2: Timeframe[] = ['1h', '4h', '1d'];
+
+  const reply_markup = {
+    inline_keyboard: [
+      [
+        ib.enabled
+          ? { text: '🔕 Выключить рассылку', callback_data: 'idl:tog' }
+          : { text: '🔔 Включить рассылку', callback_data: 'idl:tog' },
+        { text: '⚡ Проверить сейчас', callback_data: 'idl:now' },
+      ],
+      rowTf1.map((tf) => ({
+        text: tf === ib.timeframe ? `[${tf}]` : tf,
+        callback_data: `idl:tf:${tf}`,
+      })),
+      rowTf2.map((tf) => ({
+        text: tf === ib.timeframe ? `[${tf}]` : tf,
+        callback_data: `idl:tf:${tf}`,
+      })),
+      [4, 5, 6].map((lvl) => ({
+        text: lvl === ib.minScore ? `[От ${lvl}/9]` : `От ${lvl}/9`,
+        callback_data: `idl:min:${lvl}`,
+      })),
+      [
+        { text: `⚙️ Выбрать пары (${selectedCount}/${totalCount})`, callback_data: 'idl:pairs' },
+        { text: '⬅️ Меню', callback_data: 'menu:home' },
+      ],
+    ],
+  };
+
+  return { text, reply_markup };
+}
+
+function buildIdealPairsOverviewView(chatId: string) {
+  const st = getTgChatState(chatId);
+  const selectedSet = new Set(st.idealBroadcast.symbols);
+
+  const countCat = (cat: MarketCategory) => {
+    const items = getInstrumentsByCategory(cat);
+    const active = items.filter((i) => selectedSet.has(i.symbol)).length;
+    return { active, total: items.length };
+  };
+
+  const cCrypto = countCat('crypto');
+  const cFx = countCat('fx');
+  const cComm = countCat('commodities');
+  const cStocks = countCat('stocks');
+  const totalSelected = selectedSet.size;
+  const totalAll = MARKET_INSTRUMENTS.length;
+
+  const text =
+    `<b>⚙️ Выбор пар для рассылки и поиска</b>\n\n` +
+    `Отметьте нужные инструменты по категориям (сейчас выбрано: <b>${totalSelected} из ${totalAll}</b>):\n\n` +
+    `🪙 Криптовалюта: <b>${cCrypto.active}/${cCrypto.total}</b>\n` +
+    `💱 Валютные пары: <b>${cFx.active}/${cFx.total}</b>\n` +
+    `🛢️ Металлы и сырьё: <b>${cComm.active}/${cComm.total}</b>\n` +
+    `📈 Акции и ETF: <b>${cStocks.active}/${cStocks.total}</b>`;
+
+  const reply_markup = {
+    inline_keyboard: [
+      [
+        { text: `🪙 Крипта (${cCrypto.active}/${cCrypto.total})`, callback_data: 'idl:cat:crypto' },
+        { text: `💱 Валюты (${cFx.active}/${cFx.total})`, callback_data: 'idl:cat:fx' },
+      ],
+      [
+        {
+          text: `🛢️ Сырьё (${cComm.active}/${cComm.total})`,
+          callback_data: 'idl:cat:commodities',
+        },
+        { text: `📈 Акции (${cStocks.active}/${cStocks.total})`, callback_data: 'idl:cat:stocks' },
+      ],
+      [
+        { text: `✅ Выбрать все (${totalAll})`, callback_data: 'idl:all' },
+        { text: '🧹 Снять все', callback_data: 'idl:clear' },
+      ],
+      [
+        { text: '📡 К рассылке', callback_data: 'menu:ideal' },
+        { text: '🎯 Искать сейчас', callback_data: 'idl:now' },
+      ],
+    ],
+  };
+
+  return { text, reply_markup };
+}
+
+function buildIdealCategoryPairsView(chatId: string, cat: MarketCategory) {
+  const st = getTgChatState(chatId);
+  const selectedSet = new Set(st.idealBroadcast.symbols);
+  const items = getInstrumentsByCategory(cat);
+  const activeCount = items.filter((i) => selectedSet.has(i.symbol)).length;
+
+  const catTitle =
+    cat === 'crypto'
+      ? '🪙 Криптовалюты'
+      : cat === 'fx'
+      ? '💱 Валютные пары'
+      : cat === 'commodities'
+      ? '🛢️ Металлы и сырьё'
+      : '📈 Акции и ETF';
+
+  const text =
+    `<b>${catTitle}</b> (выбрано ${activeCount} из ${items.length})\n\n` +
+    `Нажимайте на пары, чтобы включить (✅) или убрать (⬜) их из рассылки:`;
+
+  const cols = cat === 'commodities' ? 2 : 2;
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  for (let i = 0; i < items.length; i += cols) {
+    rows.push(
+      items.slice(i, i + cols).map((item) => {
+        const globalIdx = MARKET_INSTRUMENTS.findIndex((m) => m.symbol === item.symbol);
+        const isSelected = selectedSet.has(item.symbol);
+        const mark = isSelected ? '✅' : '⬜';
+        const label =
+          item.category === 'commodities'
+            ? item.label
+            : item.category === 'stocks'
+            ? `${item.symbol} (${item.label})`
+            : item.symbol;
+        return {
+          text: `${mark} ${label}`,
+          callback_data: `idl:p:${globalIdx}`,
+        };
+      })
+    );
+  }
+
+  rows.push([
+    { text: '✅ Вся категория', callback_data: `idl:caton:${cat}` },
+    { text: '🧹 Снять категорию', callback_data: `idl:catoff:${cat}` },
+  ]);
+  rows.push([
+    { text: '⬅️ Все категории', callback_data: 'idl:pairs' },
+    { text: '📡 К рассылке', callback_data: 'menu:ideal' },
+  ]);
+
+  return { text, reply_markup: { inline_keyboard: rows } };
 }
 
 function buildPairsKeyboard() {
@@ -1622,16 +1951,223 @@ function startTelegramBotPoller() {
     }
   };
 
+  const activeIdealScans = new Set<string>();
+
+  const getIdealCooldownMs = (tf: Timeframe): number => {
+    switch (tf) {
+      case '1m':
+        return 3 * 60_000;
+      case '5m':
+        return 5 * 60_000;
+      case '15m':
+        return 10 * 60_000;
+      case '30m':
+        return 15 * 60_000;
+      case '1h':
+        return 30 * 60_000;
+      default:
+        return 60 * 60_000;
+    }
+  };
+
+  const isIdealMatch = (
+    item: {
+      pick: IdealTradePick;
+      analysis: Awaited<ReturnType<typeof analyzePairForOutput>>;
+    },
+    minScore: number
+  ): boolean => {
+    if (item.analysis.formatted.verdict === 'NEUTRAL') return false;
+    const maxOpp = minScore >= 5 ? 1 : 2;
+    const minLead = minScore >= 6 ? 4 : minScore === 5 ? 3 : 2;
+    return (
+      item.pick.activeScore >= minScore &&
+      item.pick.opposingScore <= maxOpp &&
+      item.pick.activeScore - item.pick.opposingScore >= minLead
+    );
+  };
+
+  const runIdealBroadcastScan = async (
+    chatId: string,
+    opts?: { forceNow?: boolean; messageId?: number }
+  ) => {
+    const st = getTgChatState(chatId);
+    const ib = st.idealBroadcast;
+    if (ib.symbols.length === 0) {
+      if (opts?.forceNow) {
+        const view = buildIdealPairsOverviewView(chatId);
+        await sendOrEdit(
+          chatId,
+          opts.messageId,
+          `⚠️ <b>Сначала выберите хотя бы 1 пару для поиска</b>\n\n${view.text}`,
+          view.reply_markup
+        );
+      }
+      return;
+    }
+    if (activeIdealScans.has(chatId)) return;
+    activeIdealScans.add(chatId);
+    try {
+      const { valid, topPicks, scannedCount } = await evaluateIdealMarketSetups(
+        ib.timeframe,
+        st.network,
+        ib.symbols,
+        st.input.stopLossPct / 100,
+        st.input.takeProfitPct / 100
+      );
+
+      const nowMs = Date.now();
+      const cooldownMs = getIdealCooldownMs(ib.timeframe);
+      const idealList = valid.filter((v) => isIdealMatch(v, ib.minScore));
+
+      const freshDeals = opts?.forceNow
+        ? idealList
+        : idealList.filter((v) => {
+            const prev = ib.lastSentBySymbol[v.pick.symbol];
+            if (!prev) return true;
+            if (prev.dir !== v.pick.direction) return true;
+            return nowMs - prev.sentAt >= cooldownMs;
+          });
+
+      if (freshDeals.length === 0) {
+        if (opts?.forceNow) {
+          const closest = topPicks
+            .map(
+              (p, idx) =>
+                `${idx + 1}. <b>${escapeTgHtml(p.symbol)}</b> — ${
+                  p.direction === 'BUY' ? '🟢 Покупка' : '🔴 Продажа'
+                } (${p.activeScore}/9, против ${p.opposingScore})`
+            )
+            .join('\n');
+          const emptyMsg =
+            `📡 <b>ПРОВЕРКА ИДЕАЛЬНЫХ СДЕЛОК (${escapeTgHtml(ib.timeframe)})</b>\n\n` +
+            `Проверено выбранных пар: <b>${scannedCount}</b>\n` +
+            `Сейчас ни одна пара не дотягивает до строгого фильтра <b>${ib.minScore}+/9</b>.\n\n` +
+            `🔎 <b>Ближайшие варианты сейчас:</b>\n${closest}\n\n` +
+            (ib.enabled
+              ? `<i>Рассылка активна — как только появится идеальная точка входа, сразу пришлю сигнал.</i>`
+              : `<i>Включите рассылку, чтобы бот сам присылал идеальные входы.</i>`);
+          const altRow = topPicks.map((p) => ({
+            text: `${p.direction === 'BUY' ? '🟢' : '🔴'} ${p.symbol}`,
+            callback_data: `ana:${p.symbol}:${p.timeframe}`,
+          }));
+          await sendOrEdit(chatId, opts.messageId, emptyMsg, {
+            inline_keyboard: [
+              altRow,
+              [
+                {
+                  text: ib.enabled ? '🔕 Стоп рассылку' : '🔔 Включить рассылку',
+                  callback_data: 'idl:tog',
+                },
+                { text: '🔄 Проверить снова', callback_data: 'idl:now' },
+              ],
+              [
+                { text: `⚙️ Пары (${ib.symbols.length})`, callback_data: 'idl:pairs' },
+                { text: '📡 Настройки', callback_data: 'menu:ideal' },
+              ],
+            ],
+          });
+        }
+        return;
+      }
+
+      const topDeals = freshDeals.slice(0, 3);
+      const lead = topDeals[0];
+      const { formatted, closedCandles, market } = lead.analysis;
+      const sourceNote = formatMarketOriginLabel(market.source);
+
+      for (const d of topDeals) {
+        ib.lastSentBySymbol[d.pick.symbol] = {
+          dir: d.pick.direction,
+          sentAt: nowMs,
+        };
+      }
+      scheduleSaveTgChatStates();
+
+      const extraBlock =
+        topDeals.length > 1
+          ? `\n\n🔥 <b>Ещё идеальные входы сейчас (${topDeals.length - 1}):</b>\n` +
+            topDeals
+              .slice(1)
+              .map(
+                (d) =>
+                  `• <b>${escapeTgHtml(d.pick.symbol)}</b> — ${
+                    d.pick.direction === 'BUY' ? '🟢 ПОВЫШЕНИЕ ⬆️' : '🔴 ПОНИЖЕНИЕ ⬇️'
+                  } (${d.pick.activeScore}/9, против ${d.pick.opposingScore}${
+                    d.pick.rsi14 !== null ? `, RSI ${d.pick.rsi14.toFixed(1)}` : ''
+                  })`
+              )
+              .join('\n')
+          : '';
+
+      const alertText =
+        `📡 <b>РАССЫЛКА · ИДЕАЛЬНАЯ СДЕЛКА (${escapeTgHtml(ib.timeframe)})</b>\n` +
+        `<i>Найдено: ${freshDeals.length} из ${scannedCount} выбранных пар · Порог ${ib.minScore}+/9</i>\n\n` +
+        `${formatted.telegramText}` +
+        `${extraBlock}\n\n` +
+        `<i>Источник: ${escapeTgHtml(sourceNote)} (${closedCandles.length} закр. свечей)</i>`;
+
+      const keyboard: Array<Array<{ text: string; callback_data: string }>> = [];
+      if (topDeals.length > 1) {
+        keyboard.push(
+          topDeals.slice(1).map((d) => ({
+            text: `${d.pick.direction === 'BUY' ? '🟢' : '🔴'} ${d.pick.symbol} (${
+              d.pick.activeScore
+            }/9)`,
+            callback_data: `ana:${d.pick.symbol}:${ib.timeframe}`,
+          }))
+        );
+      }
+      keyboard.push([
+        {
+          text: ib.enabled ? '🔕 Стоп рассылку' : '🔔 Включить рассылку',
+          callback_data: 'idl:tog',
+        },
+        { text: '🔄 Проверить снова', callback_data: 'idl:now' },
+      ]);
+      keyboard.push([
+        { text: `⚙️ Пары (${ib.symbols.length})`, callback_data: 'idl:pairs' },
+        { text: '📡 Настройки', callback_data: 'menu:ideal' },
+        { text: '🧮 Баланс', callback_data: 'menu:calc' },
+      ]);
+
+      await sendOrEdit(chatId, opts?.forceNow ? opts.messageId : undefined, alertText, {
+        inline_keyboard: keyboard,
+      });
+    } catch (err) {
+      if (opts?.forceNow) {
+        const msg =
+          err instanceof Error ? err.message : 'Не удалось проверить выбранные пары';
+        await sendOrEdit(
+          chatId,
+          undefined,
+          `⚠️ ${escapeTgHtml(msg)}`,
+          buildIdealBroadcastView(chatId).reply_markup
+        );
+      } else {
+        console.error('Telegram ideal broadcast error:', err);
+      }
+    } finally {
+      activeIdealScans.delete(chatId);
+    }
+  };
+
   const handleBestSetupRequest = async (
     chatId: string,
     messageId: number | undefined,
-    tf: Timeframe = '15m'
+    tf?: Timeframe
   ) => {
     const st = getTgChatState(chatId);
+    const activeTf = tf ?? st.idealBroadcast.timeframe ?? '15m';
+    const selectedSyms =
+      st.idealBroadcast.symbols.length > 0 ? st.idealBroadcast.symbols : ALL_MARKET_SYMBOLS;
     try {
       const { winner, topPicks, scannedCount } = await evaluateIdealMarketSetups(
-        tf,
-        st.network
+        activeTf,
+        st.network,
+        selectedSyms,
+        st.input.stopLossPct / 100,
+        st.input.takeProfitPct / 100
       );
       const bestPick = topPicks[0];
       const { formatted, closedCandles, market } = winner.analysis;
@@ -1650,11 +2186,11 @@ function startTelegramBotPoller() {
 
       const body =
         `🏆 <b>АВТОВЫБОР ИДЕАЛЬНОЙ СДЕЛКИ</b>\n` +
-        `<i>Проверено активов: ${scannedCount} · Статус: ${escapeTgHtml(
+        `<i>Проверено выбранных активов: ${scannedCount} · Статус: ${escapeTgHtml(
           bestPick.qualityLabel
         )} (${dirLabel})</i>\n\n` +
         `${formatted.telegramText}\n\n` +
-        `📋 <b>Топ-3 по рынку (${escapeTgHtml(tf)}):</b>\n${othersLine}\n\n` +
+        `📋 <b>Топ-3 из выбранных (${escapeTgHtml(activeTf)}):</b>\n${othersLine}\n\n` +
         `<i>Источник: ${escapeTgHtml(sourceNote)} (${closedCandles.length} закр. свечей)</i>`;
 
       const altButtons = topPicks.slice(1).map((p) => ({
@@ -1670,6 +2206,10 @@ function startTelegramBotPoller() {
         { text: '15m', callback_data: `ana:${bestPick.symbol}:15m` },
         { text: '30m', callback_data: `ana:${bestPick.symbol}:30m` },
         { text: '1h', callback_data: `ana:${bestPick.symbol}:1h` },
+      ]);
+      keyboard.push([
+        { text: '📡 Рассылка', callback_data: 'menu:ideal' },
+        { text: `⚙️ Пары (${selectedSyms.length})`, callback_data: 'idl:pairs' },
       ]);
       keyboard.push([
         { text: '🔄 Новый автовыбор', callback_data: 'menu:best' },
@@ -1742,9 +2282,9 @@ function startTelegramBotPoller() {
         await tgApiCall(token, 'sendMessage', {
           chat_id: chatId,
           text:
-            `<b>Sober Trade · Аналитика Binance и Bybit</b>\n\n` +
-            `Выберите категорию (Криптовалюта, Валютные пары, Акции и ETF) для расчёта EMA9, EMA21, RSI(14), MACD и причин движения, или нажмите «Автовыбор лучшей сделки».\n\n` +
-            `<i>Быстрая команда: напишите например BTC 1m, BTC 15m, EURUSD 30m или AAPL 1h.</i>`,
+            `<b>Sober Trade · Аналитика Binance, Bybit и Yahoo Finance</b>\n\n` +
+            `Выберите категорию активов для анализа, включите <b>📡 Рассылку идеальных сделок</b> по выбранным парам или нажмите «Автовыбор лучшей сделки».\n\n` +
+            `<i>Команды: /ideal (рассылка), /pairs (выбор пар), /best (лучшая сейчас), либо просто BTC 1m, EURUSD 5m, XAU 15m.</i>`,
           parse_mode: 'HTML',
           reply_markup: buildMainMenuKeyboard(),
         });
@@ -1775,16 +2315,40 @@ function startTelegramBotPoller() {
       }
 
       if (lower === '/best' || lower === 'автовыбор' || lower === 'лучшая') {
-        await handleBestSetupRequest(chatId, undefined, '15m');
+        await handleBestSetupRequest(chatId, undefined);
+        return;
+      }
+
+      if (lower === '/ideal' || lower === 'рассылка' || lower === 'идеальные') {
+        const view = buildIdealBroadcastView(chatId);
+        await tgApiCall(token, 'sendMessage', {
+          chat_id: chatId,
+          text: view.text,
+          parse_mode: 'HTML',
+          reply_markup: view.reply_markup,
+        });
+        return;
+      }
+
+      if (lower === '/pairs' || lower === 'пары') {
+        const view = buildIdealPairsOverviewView(chatId);
+        await tgApiCall(token, 'sendMessage', {
+          chat_id: chatId,
+          text: view.text,
+          parse_mode: 'HTML',
+          reply_markup: view.reply_markup,
+        });
         return;
       }
 
       if (lower === '/stop' || lower === 'стоп') {
         const st = getTgChatState(chatId);
         st.watch.enabled = false;
+        st.idealBroadcast.enabled = false;
+        scheduleSaveTgChatStates();
         await tgApiCall(token, 'sendMessage', {
           chat_id: chatId,
-          text: '🔕 Автопрогнозы перед открытием свечи остановлены.',
+          text: '🔕 Автопрогнозы и рассылка идеальных сделок остановлены.',
           reply_markup: buildMainMenuKeyboard(),
         });
         return;
@@ -1802,6 +2366,7 @@ function startTelegramBotPoller() {
           timeframe: targetTf,
           lastNotifiedTargetTs: 0,
         };
+        scheduleSaveTgChatStates();
         const isMinuteAligned = MINUTE_ALIGNED_TFS.has(targetTf);
         await tgApiCall(token, 'sendMessage', {
           chat_id: chatId,
@@ -1840,8 +2405,8 @@ function startTelegramBotPoller() {
       // Immediately acknowledge button press in Telegram so UI never spins
       const toastText = data.startsWith('ana:')
         ? `Загружаю свечи ${data.split(':')[1]} (${data.split(':')[2]})...`
-        : data === 'menu:best'
-        ? 'Ищу идеальную сделку по всему рынку...'
+        : data === 'menu:best' || data === 'idl:now'
+        ? 'Ищу идеальную сделку по выбранным парам...'
         : data.startsWith('watch:on:')
         ? 'Автопрогноз до ближайшей минуты входа включён!'
         : data === 'watch:off'
@@ -1858,11 +2423,123 @@ function startTelegramBotPoller() {
         await sendOrEdit(
           chatId,
           messageId,
-          `<b>Sober Trade · Главное меню</b>\n\nВыберите категорию активов (Крипта, Валюты, Сырьё, Акции) или нажмите «Автовыбор лучшей сделки».`,
+          `<b>Sober Trade · Главное меню</b>\n\nВыберите категорию активов, запустите поиск или включите рассылку идеальных сделок по выбранным парам.`,
           buildMainMenuKeyboard()
         );
       } else if (data === 'menu:best') {
-        await handleBestSetupRequest(chatId, messageId, '15m');
+        await handleBestSetupRequest(chatId, messageId);
+      } else if (data === 'menu:ideal') {
+        const view = buildIdealBroadcastView(chatId);
+        await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+      } else if (data === 'idl:tog') {
+        const st = getTgChatState(chatId);
+        if (!st.idealBroadcast.enabled && st.idealBroadcast.symbols.length === 0) {
+          const pView = buildIdealPairsOverviewView(chatId);
+          await sendOrEdit(
+            chatId,
+            messageId,
+            `⚠️ <b>Сначала выберите хотя бы 1 пару для рассылки</b>\n\n${pView.text}`,
+            pView.reply_markup
+          );
+          return;
+        }
+        st.idealBroadcast.enabled = !st.idealBroadcast.enabled;
+        st.idealBroadcast.lastScanKey = 0;
+        scheduleSaveTgChatStates();
+        const view = buildIdealBroadcastView(chatId);
+        await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+        if (st.idealBroadcast.enabled) {
+          runIdealBroadcastScan(chatId, { forceNow: false }).catch(() => {});
+        }
+      } else if (data === 'idl:now') {
+        await runIdealBroadcastScan(chatId, { forceNow: true, messageId });
+      } else if (data.startsWith('idl:tf:')) {
+        const tf = data.slice(7) as Timeframe;
+        if (ALLOWED_TIMEFRAMES.has(tf)) {
+          const st = getTgChatState(chatId);
+          st.idealBroadcast.timeframe = tf;
+          st.idealBroadcast.lastScanKey = 0;
+          st.idealBroadcast.lastSentBySymbol = {};
+          scheduleSaveTgChatStates();
+          const view = buildIdealBroadcastView(chatId);
+          await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+        }
+      } else if (data.startsWith('idl:min:')) {
+        const lvl = Number(data.slice(8));
+        if (lvl === 4 || lvl === 5 || lvl === 6) {
+          const st = getTgChatState(chatId);
+          st.idealBroadcast.minScore = lvl;
+          scheduleSaveTgChatStates();
+          const view = buildIdealBroadcastView(chatId);
+          await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+        }
+      } else if (data === 'idl:pairs') {
+        const view = buildIdealPairsOverviewView(chatId);
+        await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+      } else if (data === 'idl:all') {
+        const st = getTgChatState(chatId);
+        st.idealBroadcast.symbols = [...ALL_MARKET_SYMBOLS];
+        scheduleSaveTgChatStates();
+        const view = buildIdealPairsOverviewView(chatId);
+        await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+      } else if (data === 'idl:clear') {
+        const st = getTgChatState(chatId);
+        st.idealBroadcast.symbols = [];
+        st.idealBroadcast.enabled = false;
+        scheduleSaveTgChatStates();
+        const view = buildIdealPairsOverviewView(chatId);
+        await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+      } else if (data.startsWith('idl:cat:')) {
+        const cat = data.slice(8) as MarketCategory;
+        if (cat === 'crypto' || cat === 'fx' || cat === 'commodities' || cat === 'stocks') {
+          const view = buildIdealCategoryPairsView(chatId, cat);
+          await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+        }
+      } else if (data.startsWith('idl:caton:')) {
+        const cat = data.slice(10) as MarketCategory;
+        if (cat === 'crypto' || cat === 'fx' || cat === 'commodities' || cat === 'stocks') {
+          const st = getTgChatState(chatId);
+          const set = new Set(st.idealBroadcast.symbols);
+          for (const item of getInstrumentsByCategory(cat)) {
+            set.add(item.symbol);
+          }
+          st.idealBroadcast.symbols = Array.from(set);
+          scheduleSaveTgChatStates();
+          const view = buildIdealCategoryPairsView(chatId, cat);
+          await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+        }
+      } else if (data.startsWith('idl:catoff:')) {
+        const cat = data.slice(11) as MarketCategory;
+        if (cat === 'crypto' || cat === 'fx' || cat === 'commodities' || cat === 'stocks') {
+          const st = getTgChatState(chatId);
+          const removeSet = new Set(getInstrumentsByCategory(cat).map((i) => i.symbol));
+          st.idealBroadcast.symbols = st.idealBroadcast.symbols.filter((s) => !removeSet.has(s));
+          if (st.idealBroadcast.symbols.length === 0) {
+            st.idealBroadcast.enabled = false;
+          }
+          scheduleSaveTgChatStates();
+          const view = buildIdealCategoryPairsView(chatId, cat);
+          await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+        }
+      } else if (data.startsWith('idl:p:')) {
+        const idx = Number(data.slice(6));
+        const inst = Number.isInteger(idx) ? MARKET_INSTRUMENTS[idx] : undefined;
+        if (inst) {
+          const st = getTgChatState(chatId);
+          const set = new Set(st.idealBroadcast.symbols);
+          if (set.has(inst.symbol)) {
+            set.delete(inst.symbol);
+          } else {
+            set.add(inst.symbol);
+          }
+          st.idealBroadcast.symbols = Array.from(set);
+          if (st.idealBroadcast.symbols.length === 0) {
+            st.idealBroadcast.enabled = false;
+          }
+          scheduleSaveTgChatStates();
+          const view = buildIdealCategoryPairsView(chatId, inst.category);
+          await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+        }
       } else if (data === 'menu:pairs') {
         await sendOrEdit(
           chatId,
@@ -1895,6 +2572,7 @@ function startTelegramBotPoller() {
         const bal = Number(data.split(':')[1]);
         if (Number.isFinite(bal) && bal > 0) {
           getTgChatState(chatId).input.balance = bal;
+          scheduleSaveTgChatStates();
         }
         const calcView = buildCalcReply(chatId);
         await sendOrEdit(chatId, messageId, calcView.text, calcView.reply_markup);
@@ -1902,6 +2580,7 @@ function startTelegramBotPoller() {
         const share = Number(data.split(':')[1]);
         if (Number.isFinite(share)) {
           getTgChatState(chatId).input.workingSharePct = clamp(share, 20, 100);
+          scheduleSaveTgChatStates();
         }
         const calcView = buildCalcReply(chatId);
         await sendOrEdit(chatId, messageId, calcView.text, calcView.reply_markup);
@@ -1932,12 +2611,14 @@ function startTelegramBotPoller() {
             timeframe: tf,
             lastNotifiedTargetTs: 0,
           };
+          scheduleSaveTgChatStates();
           await handleAnalysisRequest(chatId, messageId, symbol, tf);
         }
       } else if (data === 'watch:off') {
         const st = getTgChatState(chatId);
         const { symbol, timeframe } = st.watch;
         st.watch.enabled = false;
+        scheduleSaveTgChatStates();
         await handleAnalysisRequest(chatId, messageId, symbol, timeframe);
       }
     }
@@ -1947,45 +2628,61 @@ function startTelegramBotPoller() {
     if (stopped) return;
     const nowMs = Date.now();
     for (const [chatId, st] of tgChatStates.entries()) {
-      if (!st.watch.enabled) continue;
-      const tf = st.watch.timeframe;
-      const isMinuteAligned = MINUTE_ALIGNED_TFS.has(tf);
-      const stepMs = isMinuteAligned ? 60_000 : TIMEFRAME_MS[tf];
-      const currentStart = Math.floor(nowMs / stepMs) * stepMs;
-      const nextStart = currentStart + stepMs;
-      const msLeft = nextStart - nowMs;
-      const leadMs = isMinuteAligned ? 16_000 : 28_000;
+      if (st.watch.enabled) {
+        const tf = st.watch.timeframe;
+        const isMinuteAligned = MINUTE_ALIGNED_TFS.has(tf);
+        const stepMs = isMinuteAligned ? 60_000 : TIMEFRAME_MS[tf];
+        const currentStart = Math.floor(nowMs / stepMs) * stepMs;
+        const nextStart = currentStart + stepMs;
+        const msLeft = nextStart - nowMs;
+        const leadMs = isMinuteAligned ? 16_000 : 28_000;
 
-      if (msLeft <= leadMs && msLeft > 2_000 && st.watch.lastNotifiedTargetTs !== nextStart) {
-        st.watch.lastNotifiedTargetTs = nextStart;
-        (async () => {
-          try {
-            const { formatted, market } = await analyzePairForOutput(
-              st.watch.symbol,
-              tf,
-              st.network,
-              st.input.stopLossPct / 100,
-              st.input.takeProfitPct / 100
-            );
-            const secsLeft = Math.max(1, Math.ceil((nextStart - Date.now()) / 1000));
-            const sourceNote = formatMarketOriginLabel(market.source);
-            const alertHeader = isMinuteAligned
-              ? `⏰ <b>ЗАРАНЕЕ ДО БЛИЖАЙШЕЙ МИНУТЫ (~${secsLeft} сек)</b>`
-              : `⏰ <b>ЗАРАНЕЕ ДО ОТКРЫТИЯ СВЕЧИ (~${secsLeft} сек)</b>`;
-            const alertText =
-              `${alertHeader}\n\n` +
-              `${formatted.telegramText}\n\n` +
-              `<i>Источник: ${escapeTgHtml(sourceNote)} · Автопрогноз перед входом</i>`;
-            await sendOrEdit(
-              chatId,
-              undefined,
-              alertText,
-              buildAnalysisInlineKeyboard(st.watch.symbol, tf, true)
-            );
-          } catch (err) {
-            console.error('Telegram pre-candle alert error:', err);
-          }
-        })();
+        if (msLeft <= leadMs && msLeft > 2_000 && st.watch.lastNotifiedTargetTs !== nextStart) {
+          st.watch.lastNotifiedTargetTs = nextStart;
+          (async () => {
+            try {
+              const { formatted, market } = await analyzePairForOutput(
+                st.watch.symbol,
+                tf,
+                st.network,
+                st.input.stopLossPct / 100,
+                st.input.takeProfitPct / 100
+              );
+              const secsLeft = Math.max(1, Math.ceil((nextStart - Date.now()) / 1000));
+              const sourceNote = formatMarketOriginLabel(market.source);
+              const alertHeader = isMinuteAligned
+                ? `⏰ <b>ЗАРАНЕЕ ДО БЛИЖАЙШЕЙ МИНУТЫ (~${secsLeft} сек)</b>`
+                : `⏰ <b>ЗАРАНЕЕ ДО ОТКРЫТИЯ СВЕЧИ (~${secsLeft} сек)</b>`;
+              const alertText =
+                `${alertHeader}\n\n` +
+                `${formatted.telegramText}\n\n` +
+                `<i>Источник: ${escapeTgHtml(sourceNote)} · Автопрогноз перед входом</i>`;
+              await sendOrEdit(
+                chatId,
+                undefined,
+                alertText,
+                buildAnalysisInlineKeyboard(st.watch.symbol, tf, true)
+              );
+            } catch (err) {
+              console.error('Telegram pre-candle alert error:', err);
+            }
+          })();
+        }
+      }
+
+      if (st.idealBroadcast.enabled && st.idealBroadcast.symbols.length > 0) {
+        const ibTf = st.idealBroadcast.timeframe;
+        const isMinAligned = MINUTE_ALIGNED_TFS.has(ibTf);
+        const stepMs = isMinAligned ? 60_000 : 300_000;
+        const currentBucket = Math.floor(nowMs / stepMs) * stepMs;
+        const nextBucket = currentBucket + stepMs;
+        const msLeft = nextBucket - nowMs;
+        const leadMs = isMinAligned ? 16_000 : 24_000;
+
+        if (msLeft <= leadMs && msLeft > 2_000 && st.idealBroadcast.lastScanKey !== nextBucket) {
+          st.idealBroadcast.lastScanKey = nextBucket;
+          runIdealBroadcastScan(chatId, { forceNow: false }).catch(() => {});
+        }
       }
     }
   }, 3_000);
