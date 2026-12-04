@@ -1,0 +1,6 @@
+{
+  "name": "AutoTradingBot — Crypto Signal & Paper Trading Terminal",
+  "description": "Algorithmic crypto trading scanner and dry-run simulator powered by EMA, RSI, MACD, and Bollinger Bands scoring with Telegram alert previews.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
