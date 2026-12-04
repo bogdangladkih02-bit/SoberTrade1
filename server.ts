@@ -486,6 +486,43 @@ async function fetchYahooKlines(
     }
   }
 
+  if (timeframe === '1d') {
+    const h4 = await fetchYahooKlines(yahooSymbol, '4h', 400);
+    const byDay = new Map<number, Candle>();
+    const nowMs = Date.now();
+    for (const bar of h4.candles) {
+      const dayTs = Math.floor(bar.ts / 86_400_000) * 86_400_000;
+      const closeTime = dayTs + 86_400_000 - 1;
+      const existing = byDay.get(dayTs);
+      if (!existing) {
+        byDay.set(dayTs, {
+          ts: dayTs,
+          closeTime,
+          open: bar.open,
+          high: bar.high,
+          low: bar.low,
+          close: bar.close,
+          vol: bar.vol,
+          isClosed: closeTime <= nowMs,
+        });
+      } else {
+        existing.high = Math.max(existing.high, bar.high);
+        existing.low = Math.min(existing.low, bar.low);
+        existing.close = bar.close;
+        existing.vol += bar.vol;
+      }
+    }
+    const daily = Array.from(byDay.values())
+      .sort((a, b) => a.ts - b.ts)
+      .slice(-limit);
+    if (daily.length >= 30) {
+      return {
+        ...h4,
+        candles: daily,
+      };
+    }
+  }
+
   throw new Error(`Не удалось загрузить котировки ${yahooSymbol} (${lastErrMessage}).`);
 }
 
@@ -1703,15 +1740,19 @@ function buildIdealCategoryPairsView(chatId: string, cat: MarketCategory) {
 }
 
 function buildPairsKeyboard() {
+  const nCrypto = getInstrumentsByCategory('crypto').length;
+  const nFx = getInstrumentsByCategory('fx').length;
+  const nComm = getInstrumentsByCategory('commodities').length;
+  const nStocks = getInstrumentsByCategory('stocks').length;
   return {
     inline_keyboard: [
       [
-        { text: '🪙 Криптовалюта', callback_data: 'cat:crypto' },
-        { text: '💱 Валютные пары (10)', callback_data: 'cat:fx' },
+        { text: `🪙 Криптовалюта (${nCrypto})`, callback_data: 'cat:crypto' },
+        { text: `💱 Валютные пары (${nFx})`, callback_data: 'cat:fx' },
       ],
       [
-        { text: '🛢️ Металлы и сырьё (6)', callback_data: 'cat:commodities' },
-        { text: '📈 Акции и ETF (10)', callback_data: 'cat:stocks' },
+        { text: `🛢️ Металлы и сырьё (${nComm})`, callback_data: 'cat:commodities' },
+        { text: `📈 Акции и ETF (${nStocks})`, callback_data: 'cat:stocks' },
       ],
       [{ text: '⬅️ Главное меню', callback_data: 'menu:home' }],
     ],
