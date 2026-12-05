@@ -1,3 +1,5 @@
+export const MIN_BALANCE_USD = 10;
+
 export interface BalanceCalcInput {
   balance: number;
   workingSharePct: number; // % of total balance allocated to active trading (rest is reserve)

@@ -12,13 +12,24 @@ if (typeof net.setDefaultAutoSelectFamily === 'function') {
   net.setDefaultAutoSelectFamily(false);
 }
 import {
+  BACKTEST_INDICATOR_PRESETS,
+  type BacktestIndicatorPresetId,
+  runHistoryBacktest,
+  runPresetComparison,
+} from './src/engine/backtester.ts';
+import { renderBacktestChartPng, renderTradeChartPng } from './src/engine/chartRenderer.ts';
+import {
   calcIndicators,
   calcPositionSize,
   calcScore,
   DEFAULT_INDICATOR_CONFIG,
 } from './src/engine/indicators.ts';
 import { buildFormattedSignal } from './src/engine/signalFormatter.ts';
-import { calculateBalanceAllocation, type BalanceCalcInput } from './src/types/calculator.ts';
+import {
+  type BalanceCalcInput,
+  calculateBalanceAllocation,
+  MIN_BALANCE_USD,
+} from './src/types/calculator.ts';
 import {
   getInstrument,
   getInstrumentsByCategory,
@@ -621,6 +632,327 @@ async function fetchMarketKlines(
   return reqPromise;
 }
 
+const historicalKlineCache = new Map<string, { data: MarketFetchResult; expiresAt: number }>();
+
+async function fetchBinanceHistoryRange(
+  symbol: string,
+  timeframe: Timeframe,
+  startMs: number,
+  useTestnet = false
+): Promise<MarketFetchResult> {
+  const bSym = toBinanceSymbol(symbol);
+  const hosts = getBinanceHosts(useTestnet);
+  const source: MarketDataOrigin = useTestnet ? 'binance-testnet' : 'binance-spot';
+  const tfMs = TIMEFRAME_MS[timeframe];
+  const nowMs = Date.now();
+  const byTs = new Map<number, Candle>();
+
+  let endTime = nowMs;
+  for (let batch = 0; batch < 6; batch++) {
+    let rawBatch: Array<Array<string | number>> | null = null;
+    for (const host of hosts) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 6000);
+        const url = `${host}/api/v3/klines?symbol=${encodeURIComponent(
+          bSym
+        )}&interval=${encodeURIComponent(timeframe)}&limit=1000&endTime=${endTime}`;
+        const resp = await fetch(url, { signal: controller.signal });
+        clearTimeout(timer);
+        if (resp.ok) {
+          const parsed = (await resp.json()) as Array<Array<string | number>>;
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            rawBatch = parsed;
+            break;
+          }
+        }
+      } catch {
+        // try next host
+      }
+    }
+    if (!rawBatch || rawBatch.length === 0) break;
+
+    let oldestTs = Infinity;
+    for (const row of rawBatch) {
+      const ts = Number(row[0]);
+      const closeTime = Number(row[6]);
+      if (ts < oldestTs) oldestTs = ts;
+      byTs.set(ts, {
+        ts,
+        closeTime,
+        open: Number(row[1]),
+        high: Number(row[2]),
+        low: Number(row[3]),
+        close: Number(row[4]),
+        vol: Number(row[5]),
+        isClosed: closeTime <= nowMs,
+      });
+    }
+    if (oldestTs <= startMs || rawBatch.length < 950) break;
+    endTime = oldestTs - tfMs;
+  }
+
+  const candles = Array.from(byTs.values())
+    .filter((c) => c.ts >= startMs - tfMs * 40)
+    .sort((a, b) => a.ts - b.ts);
+  if (candles.length < 40) {
+    throw new Error(`Недостаточно исторических свечей Binance для ${symbol}`);
+  }
+  const first = candles[0].open || 1;
+  const lastClose = candles[candles.length - 1].close;
+  return {
+    candles,
+    livePrice: lastClose,
+    change24hPct: ((lastClose - first) / first) * 100,
+    source,
+    fetchedAt: formatTimestamp(),
+  };
+}
+
+async function fetchBybitHistoryRange(
+  bybitSymbol: string,
+  bybitCategory: 'spot' | 'linear',
+  timeframe: Timeframe,
+  startMs: number
+): Promise<MarketFetchResult> {
+  const interval = BYBIT_INTERVAL_MAP[timeframe];
+  const tfMs = TIMEFRAME_MS[timeframe];
+  const nowMs = Date.now();
+  const byTs = new Map<number, Candle>();
+
+  let endTime = nowMs;
+  for (let batch = 0; batch < 6; batch++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const url = `https://api.bybit.com/v5/market/kline?category=${bybitCategory}&symbol=${encodeURIComponent(
+        bybitSymbol
+      )}&interval=${encodeURIComponent(interval)}&limit=1000&end=${endTime}`;
+      const resp = await fetch(url, { signal: controller.signal });
+      clearTimeout(timer);
+      if (!resp.ok) break;
+      const json = (await resp.json()) as {
+        retCode?: number;
+        result?: { list?: Array<Array<string>> };
+      };
+      const list = json.result?.list;
+      if (json.retCode !== 0 || !Array.isArray(list) || list.length === 0) break;
+
+      let oldestTs = Infinity;
+      for (const row of list) {
+        const ts = Number(row[0]);
+        const closeTime = ts + tfMs - 1;
+        if (ts < oldestTs) oldestTs = ts;
+        byTs.set(ts, {
+          ts,
+          closeTime,
+          open: Number(row[1]),
+          high: Number(row[2]),
+          low: Number(row[3]),
+          close: Number(row[4]),
+          vol: Number(row[5]),
+          isClosed: closeTime <= nowMs,
+        });
+      }
+      if (oldestTs <= startMs || list.length < 950) break;
+      endTime = oldestTs - tfMs;
+    } catch {
+      clearTimeout(timer);
+      break;
+    }
+  }
+
+  const candles = Array.from(byTs.values())
+    .filter((c) => c.ts >= startMs - tfMs * 40)
+    .sort((a, b) => a.ts - b.ts);
+  if (candles.length < 40) {
+    throw new Error(`Недостаточно исторических свечей Bybit для ${bybitSymbol}`);
+  }
+  const first = candles[0].open || 1;
+  const lastClose = candles[candles.length - 1].close;
+  return {
+    candles,
+    livePrice: lastClose,
+    change24hPct: ((lastClose - first) / first) * 100,
+    source: bybitCategory === 'linear' ? 'bybit-linear' : 'bybit-spot',
+    fetchedAt: formatTimestamp(),
+  };
+}
+
+async function fetchYahooHistoryRange(
+  yahooSymbol: string,
+  timeframe: Timeframe,
+  months: 3 | 6
+): Promise<MarketFetchResult> {
+  const hosts = ['https://query1.finance.yahoo.com', 'https://query2.finance.yahoo.com'];
+  const range =
+    timeframe === '15m' || timeframe === '30m'
+      ? '60d'
+      : months >= 6
+      ? '1y'
+      : '6mo';
+  const tfMs = TIMEFRAME_MS[timeframe];
+  const cutoffMs = Date.now() - months * 30 * 86_400_000 - tfMs * 40;
+
+  for (const host of hosts) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const url = `${host}/v8/finance/chart/${encodeURIComponent(
+        yahooSymbol
+      )}?interval=${encodeURIComponent(timeframe)}&range=${encodeURIComponent(range)}`;
+      const resp = await fetch(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!resp.ok) continue;
+
+      const json = (await resp.json()) as {
+        chart?: {
+          result?: Array<{
+            timestamp?: number[];
+            indicators?: {
+              quote?: Array<{
+                open?: Array<number | null>;
+                high?: Array<number | null>;
+                low?: Array<number | null>;
+                close?: Array<number | null>;
+                volume?: Array<number | null>;
+              }>;
+            };
+          }>;
+        };
+      };
+      const res = json.chart?.result?.[0];
+      const timestamps = res?.timestamp ?? [];
+      const quote = res?.indicators?.quote?.[0];
+      if (!res || !quote || timestamps.length < 40) continue;
+
+      const nowMs = Date.now();
+      const byTs = new Map<number, Candle>();
+      for (let i = 0; i < timestamps.length; i++) {
+        const rawTs = timestamps[i];
+        const open = quote.open?.[i];
+        const high = quote.high?.[i];
+        const low = quote.low?.[i];
+        const close = quote.close?.[i];
+        const vol = quote.volume?.[i] ?? 0;
+        if (
+          typeof rawTs !== 'number' ||
+          typeof open !== 'number' ||
+          typeof high !== 'number' ||
+          typeof low !== 'number' ||
+          typeof close !== 'number' ||
+          open <= 0 ||
+          close <= 0
+        ) {
+          continue;
+        }
+        const ts = rawTs * 1000;
+        if (ts < cutoffMs) continue;
+        const closeTime = ts + tfMs - 1;
+        byTs.set(ts, {
+          ts,
+          closeTime,
+          open,
+          high,
+          low,
+          close,
+          vol: typeof vol === 'number' && Number.isFinite(vol) ? vol : 0,
+          isClosed: closeTime <= nowMs,
+        });
+      }
+      const candles = Array.from(byTs.values()).sort((a, b) => a.ts - b.ts);
+      if (candles.length < 40) continue;
+
+      const first = candles[0].open || 1;
+      const lastClose = candles[candles.length - 1].close;
+      return {
+        candles,
+        livePrice: lastClose,
+        change24hPct: ((lastClose - first) / first) * 100,
+        source: 'yahoo',
+        fetchedAt: formatTimestamp(),
+      };
+    } catch {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error(`Не удалось загрузить историю Yahoo Finance для ${yahooSymbol}`);
+}
+
+async function fetchHistoricalKlines(
+  symbol: string,
+  timeframe: Timeframe,
+  preferredFeed: FeedSource,
+  months: 3 | 6
+): Promise<MarketFetchResult> {
+  const effectiveTf: Timeframe = timeframe === '1m' || timeframe === '5m' ? '15m' : timeframe;
+  const key = `${symbol}:${effectiveTf}:${preferredFeed}:${months}m`;
+  const cached = historicalKlineCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+
+  const inst = getInstrument(symbol);
+  if (!inst) throw new Error(`Инструмент ${symbol} не поддерживается`);
+  const startMs = Date.now() - months * 30 * 86_400_000;
+
+  let result: MarketFetchResult;
+  if (inst.category !== 'crypto') {
+    if (inst.bybitSymbol && inst.bybitCategory) {
+      try {
+        result = await fetchBybitHistoryRange(
+          inst.bybitSymbol,
+          inst.bybitCategory,
+          effectiveTf,
+          startMs
+        );
+      } catch (err) {
+        if (inst.yahooSymbol) {
+          result = await fetchYahooHistoryRange(inst.yahooSymbol, effectiveTf, months);
+        } else {
+          throw err;
+        }
+      }
+    } else if (inst.yahooSymbol) {
+      result = await fetchYahooHistoryRange(inst.yahooSymbol, effectiveTf, months);
+    } else {
+      throw new Error(`Для ${symbol} нет источника истории`);
+    }
+  } else if (preferredFeed === 'bybit' && inst.bybitSymbol && inst.bybitCategory) {
+    result = await fetchBybitHistoryRange(
+      inst.bybitSymbol,
+      inst.bybitCategory,
+      effectiveTf,
+      startMs
+    );
+  } else if (inst.binanceSymbol) {
+    result = await fetchBinanceHistoryRange(
+      symbol,
+      effectiveTf,
+      startMs,
+      preferredFeed === 'testnet'
+    );
+  } else if (inst.bybitSymbol && inst.bybitCategory) {
+    result = await fetchBybitHistoryRange(
+      inst.bybitSymbol,
+      inst.bybitCategory,
+      effectiveTf,
+      startMs
+    );
+  } else {
+    throw new Error(`Нет источника истории для ${symbol}`);
+  }
+
+  if (historicalKlineCache.size > 30) {
+    historicalKlineCache.clear();
+  }
+  historicalKlineCache.set(key, { data: result, expiresAt: Date.now() + 120_000 });
+  return result;
+}
+
 async function fetchLatestPrice(
   symbol: string,
   useTestnet = getDefaultUseTestnet()
@@ -824,6 +1156,34 @@ class BotRuntime {
     const dispatched = await this.dispatchTelegram(msg);
     this.logTelegram('close', `${symbol} закрыта (${reason})`, msg, dispatched);
 
+    if (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID) {
+      fetchMarketKlines(symbol, pos.timeframe, getDefaultUseTestnet() ? 'testnet' : 'spot', 90)
+        .then((mkt) => {
+          const enriched = calcIndicators(mkt.candles, this.config.indicators);
+          const png = renderTradeChartPng({
+            symbol,
+            timeframe: pos.timeframe,
+            candles: enriched,
+            mode: 'EXIT',
+            direction: pos.side === 'buy' ? 'BUY' : 'SELL',
+            entryPrice: pos.entry,
+            exitPrice: cp,
+            exitTs: Date.now(),
+            slPrice: pos.sl,
+            tpPrice: pos.tp,
+            pnlUsdt: pnl,
+            pnlPct,
+          });
+          return tgSendPhoto(
+            process.env.TELEGRAM_BOT_TOKEN!,
+            process.env.TELEGRAM_CHAT_ID!,
+            png,
+            `${emoji} ВЫХОД ${symbol} (${pos.timeframe}) · PnL ${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} USDT (${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%)`
+          );
+        })
+        .catch(() => {});
+    }
+
     return closed;
   }
 
@@ -875,6 +1235,37 @@ class BotRuntime {
       `🆔 Ордер: ${oid}`;
     const dispatched = await this.dispatchTelegram(msg);
     this.logTelegram('trade', `${signal.symbol} ${side === 'buy' ? 'ПОКУПКА' : 'ПРОДАЖА'}`, msg, dispatched);
+
+    if (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID) {
+      fetchMarketKlines(
+        signal.symbol,
+        signal.timeframe,
+        getDefaultUseTestnet() ? 'testnet' : 'spot',
+        90
+      )
+        .then((mkt) => {
+          const enriched = calcIndicators(mkt.candles, this.config.indicators);
+          const png = renderTradeChartPng({
+            symbol: signal.symbol,
+            timeframe: signal.timeframe,
+            candles: enriched,
+            mode: 'ENTRY',
+            direction: signal.direction,
+            entryPrice: signal.price,
+            entryTs: Date.now(),
+            slPrice: sl,
+            tpPrice: tp,
+            scoreLabel: `SCORE ${signal.score}/9`,
+          });
+          return tgSendPhoto(
+            process.env.TELEGRAM_BOT_TOKEN!,
+            process.env.TELEGRAM_CHAT_ID!,
+            png,
+            `📈 ВХОД ${signal.symbol} (${signal.timeframe}) · ${side === 'buy' ? 'BUY' : 'SELL'} @ ${signal.price.toFixed(4)}`
+          );
+        })
+        .catch(() => {});
+    }
 
     return pos;
   }
@@ -1045,10 +1436,35 @@ interface IdealBroadcastState {
 
 type BestPickScope = 'all' | 'custom' | MarketCategory;
 
+interface TgTrackedTrade {
+  id: string;
+  symbol: string;
+  timeframe: Timeframe;
+  direction: 'BUY' | 'SELL';
+  entryPrice: number;
+  slPrice: number;
+  tpPrice: number;
+  entryUsd: number;
+  openedAtTs: number;
+  lastCheckedTs?: number;
+}
+
+interface TgBacktestPrefs {
+  symbol: string;
+  timeframe: Timeframe;
+  months: 3 | 6;
+  minScore: number;
+  indicatorPreset: BacktestIndicatorPresetId;
+}
+
 interface TgUserCalcState {
   input: BalanceCalcInput;
   network: FeedSource;
   bestScope: BestPickScope;
+  sendChartScreenshots: boolean;
+  awaitingInput: 'calc_balance' | null;
+  trackedTrades: TgTrackedTrade[];
+  backtest: TgBacktestPrefs;
   watch: {
     enabled: boolean;
     symbol: string;
@@ -1077,7 +1493,7 @@ function isValidBestScope(val: unknown): val is BestPickScope {
 function createDefaultTgState(): TgUserCalcState {
   return {
     input: {
-      balance: 1000,
+      balance: 100,
       workingSharePct: 60,
       maxTrades: 3,
       riskPct: 2,
@@ -1086,6 +1502,16 @@ function createDefaultTgState(): TgUserCalcState {
     },
     network: 'spot',
     bestScope: 'all',
+    sendChartScreenshots: true,
+    awaitingInput: null,
+    trackedTrades: [],
+    backtest: {
+      symbol: 'BTC/USDT',
+      timeframe: '1h',
+      months: 3,
+      minScore: 5,
+      indicatorPreset: 'std',
+    },
     watch: {
       enabled: false,
       symbol: 'BTC/USDT',
@@ -1148,13 +1574,65 @@ function loadTgChatStates() {
           ? saved.watch.symbol
           : def.watch.symbol;
 
+      const btSaved = saved.backtest;
+      const btSym =
+        btSaved?.symbol && ALLOWED_SYMBOLS.has(btSaved.symbol)
+          ? btSaved.symbol
+          : def.backtest.symbol;
+      const btTf =
+        btSaved?.timeframe && ALLOWED_TIMEFRAMES.has(btSaved.timeframe)
+          ? btSaved.timeframe
+          : def.backtest.timeframe;
+      const btMonths: 3 | 6 = btSaved?.months === 6 ? 6 : 3;
+      const btMin =
+        typeof btSaved?.minScore === 'number' && [4, 5, 6].includes(btSaved.minScore)
+          ? btSaved.minScore
+          : def.backtest.minScore;
+      const btPreset: BacktestIndicatorPresetId =
+        btSaved?.indicatorPreset === 'fast' || btSaved?.indicatorPreset === 'slow'
+          ? btSaved.indicatorPreset
+          : 'std';
+
+      const trackedTrades = Array.isArray(saved.trackedTrades)
+        ? saved.trackedTrades.filter(
+            (t): t is TgTrackedTrade =>
+              Boolean(
+                t &&
+                  typeof t.id === 'string' &&
+                  ALLOWED_SYMBOLS.has(t.symbol) &&
+                  ALLOWED_TIMEFRAMES.has(t.timeframe) &&
+                  (t.direction === 'BUY' || t.direction === 'SELL') &&
+                  Number.isFinite(t.entryPrice) &&
+                  t.entryPrice > 0
+              )
+          )
+        : [];
+
+      const mergedInput = { ...def.input, ...(saved.input ?? {}) };
+      if (!Number.isFinite(mergedInput.balance) || mergedInput.balance < MIN_BALANCE_USD) {
+        mergedInput.balance = MIN_BALANCE_USD;
+      }
+
       tgChatStates.set(chatId, {
-        input: { ...def.input, ...(saved.input ?? {}) },
+        input: mergedInput,
         network:
           saved.network === 'bybit' || saved.network === 'testnet' || saved.network === 'spot'
             ? saved.network
             : def.network,
         bestScope: isValidBestScope(saved.bestScope) ? saved.bestScope : def.bestScope,
+        sendChartScreenshots:
+          typeof saved.sendChartScreenshots === 'boolean'
+            ? saved.sendChartScreenshots
+            : def.sendChartScreenshots,
+        awaitingInput: null,
+        trackedTrades,
+        backtest: {
+          symbol: btSym,
+          timeframe: btTf,
+          months: btMonths,
+          minScore: btMin,
+          indicatorPreset: btPreset,
+        },
         watch: {
           enabled: Boolean(saved.watch?.enabled),
           symbol: wSym,
@@ -1639,6 +2117,92 @@ async function tgApiCall<T = unknown>(
   });
 }
 
+async function tgSendPhoto(
+  token: string,
+  chatId: string | number,
+  pngBuffer: Buffer,
+  caption: string,
+  reply_markup?: Record<string, unknown>,
+  timeoutMs = 15_000
+): Promise<{ ok: boolean; error_code?: number; description?: string }> {
+  const boundary = `----SoberTradeChart${Date.now()}${Math.random().toString(36).slice(2, 8)}`;
+  const safeCaption = caption.slice(0, 1000);
+  const parts: Buffer[] = [];
+
+  const appendField = (name: string, value: string) => {
+    parts.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`,
+        'utf8'
+      )
+    );
+  };
+
+  appendField('chat_id', String(chatId));
+  appendField('parse_mode', 'HTML');
+  appendField('caption', safeCaption);
+  if (reply_markup) {
+    appendField('reply_markup', JSON.stringify(reply_markup));
+  }
+  parts.push(
+    Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="photo"; filename="chart.png"\r\nContent-Type: image/png\r\n\r\n`,
+      'utf8'
+    )
+  );
+  parts.push(pngBuffer);
+  parts.push(Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'));
+  const body = Buffer.concat(parts);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const done = (res: { ok: boolean; error_code?: number; description?: string }) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(res);
+    };
+
+    const req = https.request(
+      {
+        hostname: 'api.telegram.org',
+        port: 443,
+        path: `/bot${token}/sendPhoto`,
+        method: 'POST',
+        family: 4,
+        agent: tgHttpsAgent,
+        headers: {
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+          'Content-Length': body.length,
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          try {
+            done(JSON.parse(raw) as { ok: boolean; error_code?: number; description?: string });
+          } catch {
+            done({ ok: false, error_code: res.statusCode || 502, description: raw.slice(0, 160) });
+          }
+        });
+        res.on('error', (err) => done({ ok: false, description: err.message }));
+      }
+    );
+
+    timer = setTimeout(() => {
+      req.destroy();
+      done({ ok: false, description: 'sendPhoto timeout' });
+    }, timeoutMs);
+
+    req.on('error', (err) => done({ ok: false, description: err.message }));
+    req.write(body);
+    req.end();
+  });
+}
+
 function escapeTgHtml(str: string): string {
   return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
@@ -1646,7 +2210,8 @@ function escapeTgHtml(str: string): string {
 function buildAnalysisInlineKeyboard(
   symbol: string,
   activeTf: Timeframe,
-  isWatchActive = false
+  isWatchActive = false,
+  openTrade?: TgTrackedTrade
 ) {
   const row1: Timeframe[] = ['1m', '5m', '15m', '30m'];
   const row2: Timeframe[] = ['1h', '4h', '1d'];
@@ -1663,13 +2228,24 @@ function buildAnalysisInlineKeyboard(
         })),
         { text: '🔄', callback_data: `ana:${symbol}:${activeTf}` },
       ],
+      openTrade
+        ? [
+            { text: '📸 График EMA/RSI', callback_data: `chart:${symbol}:${activeTf}` },
+            { text: `🔒 Выйти (${openTrade.direction})`, callback_data: `tclose:${openTrade.id}` },
+          ]
+        : [
+            { text: '🟢 Вход ↑', callback_data: `topen:${symbol}:${activeTf}:BUY` },
+            { text: '🔴 Вход ↓', callback_data: `topen:${symbol}:${activeTf}:SELL` },
+            { text: '📸 График', callback_data: `chart:${symbol}:${activeTf}` },
+          ],
       [
         isWatchActive
           ? { text: '🔕 Стоп автосигнал', callback_data: 'watch:off' }
           : { text: `🔔 Заранее (${activeTf})`, callback_data: `watch:on:${symbol}:${activeTf}` },
-        { text: '🎯 Лучшая', callback_data: 'menu:best' },
+        { text: '🧪 Тест 3–6м', callback_data: `bt:sym:${symbol}` },
       ],
       [
+        { text: '🎯 Лучшая', callback_data: 'menu:best' },
         { text: '📂 Категории', callback_data: 'menu:pairs' },
         { text: '🧮 Баланс', callback_data: 'menu:calc' },
       ],
@@ -1735,7 +2311,11 @@ function buildMainMenuKeyboard() {
         { text: 'EUR/USD · 15m', callback_data: 'ana:EUR/USD:15m' },
       ],
       [
-        { text: '🧮 Калькулятор', callback_data: 'menu:calc' },
+        { text: '🧮 Калькулятор ($10+)', callback_data: 'menu:calc' },
+        { text: '🧪 Тест 3–6 мес', callback_data: 'menu:bt' },
+      ],
+      [
+        { text: '📊 Активные сделки', callback_data: 'menu:trades' },
         { text: '⚙️ Настройки', callback_data: 'menu:settings' },
       ],
     ],
@@ -1761,6 +2341,7 @@ function buildSettingsView(chatId: string) {
     `🎯 <b>Категория автовыбора:</b> ${escapeTgHtml(formatScopeLabel(scope, customCount))}\n` +
     `⏱️ <b>Таймфрейм по умолчанию:</b> ${escapeTgHtml(ib.timeframe)}\n` +
     `📡 <b>Фильтр силы сигнала:</b> от ${ib.minScore}/9\n` +
+    `📸 <b>Скриншоты EMA/RSI на сигналах:</b> ${st.sendChartScreenshots ? '🟢 Включены' : '⚪ Выключены'}\n` +
     `🏦 <b>Источник крипто-котировок:</b> ${escapeTgHtml(formatNetworkLabel(st.network))}\n` +
     `📋 <b>Ручной список пар:</b> ${customCount} из ${ALL_MARKET_SYMBOLS.length}\n\n` +
     `<i>Выберите категорию ниже — «🎯 Автовыбор лучшей сделки» будет искать только в ней (или по всем сразу):</i>`;
@@ -1800,7 +2381,14 @@ function buildSettingsView(chatId: string) {
         callback_data: `set:min:${lvl}`,
       })),
       [
-        { text: '🎯 Запустить автовыбор', callback_data: 'menu:best' },
+        {
+          text: st.sendChartScreenshots ? '📸 Скрины EMA/RSI: 🟢 Вкл' : '📸 Скрины EMA/RSI: ⚪ Выкл',
+          callback_data: 'set:chart:tog',
+        },
+        { text: '🧪 Тест 3–6 мес', callback_data: 'menu:bt' },
+      ],
+      [
+        { text: '🎯 Автовыбор сейчас', callback_data: 'menu:best' },
         { text: '⚙️ Выбрать пары', callback_data: 'idl:pairs' },
       ],
       [
@@ -2056,40 +2644,160 @@ function buildTimeframesKeyboard(symbol: string) {
 
 function buildCalcReply(chatId: string) {
   const st = getTgChatState(chatId);
+  if (st.input.balance < MIN_BALANCE_USD) {
+    st.input.balance = MIN_BALANCE_USD;
+  }
   const alloc = calculateBalanceAllocation(st.input, 0);
   const reservePct = 100 - st.input.workingSharePct;
+  const binaryProfit80 = alloc.effectiveEntryUsdt * 0.8;
 
   const text =
-    `<b>🧮 Sober Trade · Калькулятор баланса</b>\n\n` +
-    `💼 <b>Общий баланс:</b> ${st.input.balance.toFixed(2)} USDT\n` +
-    `⚡ <b>В работу (${st.input.workingSharePct}%):</b> ${alloc.workingCapital.toFixed(2)} USDT\n` +
-    `🛡️ <b>Резерв (${reservePct}%):</b> ${alloc.reserveCapital.toFixed(2)} USDT\n\n` +
-    `🎯 <b>Лимит 1 слота (из ${st.input.maxTrades}):</b> ${alloc.slotBudget.toFixed(2)} USDT\n` +
-    `💵 <b>Рекомендуемый вход:</b> ${alloc.effectiveEntryUsdt.toFixed(2)} USDT\n` +
-    `🛑 <b>Риск на сделку (SL ${st.input.stopLossPct}%):</b> -${alloc.riskUsdt.toFixed(2)} USDT\n` +
-    `📈 <b>Потенц. прибыль (TP ${st.input.takeProfitPct}%):</b> +${alloc.potentialProfitUsdt.toFixed(2)} USDT (R:R 1:${alloc.rrRatio.toFixed(2)})\n\n` +
-    `<i>Свой расчёт: /calc 2000 60 3 2 2 4\n(баланс, % в работу, слотов, риск%, SL%, TP%)</i>`;
+    `<b>🧮 Sober Trade · Калькулятор баланса (от $${MIN_BALANCE_USD})</b>\n\n` +
+    `💼 <b>Общий баланс:</b> $${st.input.balance.toFixed(2)}\n` +
+    `⚡ <b>В работу (${st.input.workingSharePct}%):</b> $${alloc.workingCapital.toFixed(2)}\n` +
+    `🛡️ <b>Резерв (${reservePct}%):</b> $${alloc.reserveCapital.toFixed(2)}\n\n` +
+    `📦 <b>Слотов (макс. сделок одновременно):</b> ${st.input.maxTrades} (по $${alloc.slotBudget.toFixed(2)})\n` +
+    `💵 <b>Рекомендуемый вход в 1 сделку:</b> $${alloc.effectiveEntryUsdt.toFixed(2)} (${alloc.entryPctOfTotal.toFixed(1)}% банка)\n` +
+    `🛑 <b>Риск по SL (${st.input.stopLossPct}%):</b> -$${alloc.riskUsdt.toFixed(2)}\n` +
+    `📈 <b>Потенц. прибыль по TP (${st.input.takeProfitPct}%):</b> +$${alloc.potentialProfitUsdt.toFixed(2)} (R:R 1:${alloc.rrRatio.toFixed(2)})\n` +
+    `⏱️ <b>При выплате ~80% (экспирация):</b> +$${binaryProfit80.toFixed(2)}\n\n` +
+    `<i>Нажмите «✏️ Ввести свою сумму» или напишите /calc 250 60 3 2 2 4 (минимум $${MIN_BALANCE_USD}).</i>`;
+
+  const balMark = (b: number) => (Math.abs(st.input.balance - b) < 0.01 ? `[$${b}]` : `$${b}`);
+  const slotMark = (n: number) => (st.input.maxTrades === n ? `[${n} сл.]` : `${n} сл.`);
+  const riskMark = (r: number) => (Math.abs(st.input.riskPct - r) < 0.05 ? `[Риск ${r}%]` : `${r}%`);
 
   const reply_markup = {
     inline_keyboard: [
       [
-        { text: '500 USDT', callback_data: 'calc_bal:500' },
-        { text: '1000 USDT', callback_data: 'calc_bal:1000' },
-        { text: '5000 USDT', callback_data: 'calc_bal:5000' },
+        { text: balMark(10), callback_data: 'calc_bal:10' },
+        { text: balMark(25), callback_data: 'calc_bal:25' },
+        { text: balMark(50), callback_data: 'calc_bal:50' },
+        { text: balMark(100), callback_data: 'calc_bal:100' },
       ],
       [
-        { text: 'Резерв 60% (40/60)', callback_data: 'calc_share:40' },
-        { text: 'Баланс (60/40)', callback_data: 'calc_share:60' },
-        { text: 'Актив (80/20)', callback_data: 'calc_share:80' },
+        { text: balMark(500), callback_data: 'calc_bal:500' },
+        { text: balMark(1000), callback_data: 'calc_bal:1000' },
+        { text: '✏️ Ввести свою сумму', callback_data: 'calc_custom' },
       ],
       [
-        { text: '📊 Анализ рынка', callback_data: 'menu:pairs' },
+        { text: st.input.workingSharePct === 40 ? '[40/60]' : '40/60', callback_data: 'calc_share:40' },
+        { text: st.input.workingSharePct === 60 ? '[60/40]' : '60/40', callback_data: 'calc_share:60' },
+        { text: st.input.workingSharePct === 80 ? '[80/20]' : '80/20', callback_data: 'calc_share:80' },
+      ],
+      [1, 2, 3, 5].map((s) => ({
+        text: slotMark(s),
+        callback_data: `calc_slots:${s}`,
+      })),
+      [1, 2, 3, 5].map((r) => ({
+        text: riskMark(r),
+        callback_data: `calc_risk:${r}`,
+      })),
+      [
+        { text: '🧪 Проверить в истории', callback_data: 'menu:bt' },
         { text: '⬅️ Меню', callback_data: 'menu:home' },
       ],
     ],
   };
 
   return { text, reply_markup };
+}
+
+function buildTrackedTradesView(chatId: string) {
+  const st = getTgChatState(chatId);
+  const list = st.trackedTrades;
+  if (list.length === 0) {
+    return {
+      text:
+        `<b>📊 Активные отслеживаемые сделки</b>\n\n` +
+        `Сейчас нет открытых сделок в трекинге.\n` +
+        `Откройте любую пару (или запустите автовыбор) и нажмите <b>«🟢 Вход ↑»</b> или <b>«🔴 Вход ↓»</b> — бот пришлёт скриншот графика с EMA/RSI при входе и автоматически отправит скриншот при достижении TP/SL.`,
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: '🎯 Автовыбор лучшей', callback_data: 'menu:best' },
+            { text: '📂 Категории', callback_data: 'menu:pairs' },
+          ],
+          [{ text: '⬅️ Главное меню', callback_data: 'menu:home' }],
+        ],
+      },
+    };
+  }
+
+  const lines = list.map((t, idx) => {
+    const dirIcon = t.direction === 'BUY' ? '🟢 ВВЕРХ' : '🔴 ВНИЗ';
+    return (
+      `${idx + 1}. <b>${escapeTgHtml(t.symbol)}</b> (${escapeTgHtml(t.timeframe)}) · ${dirIcon}\n` +
+      `   Вход: <code>${t.entryPrice.toFixed(4)}</code> ($${t.entryUsd.toFixed(2)}) · TP <code>${t.tpPrice.toFixed(4)}</code> · SL <code>${t.slPrice.toFixed(4)}</code>`
+    );
+  });
+
+  const rows: Array<Array<{ text: string; callback_data: string }>> = list.map((t) => [
+    { text: `📸 ${t.symbol}`, callback_data: `chart:${t.symbol}:${t.timeframe}` },
+    { text: `🔒 Закрыть ${t.symbol}`, callback_data: `tclose:${t.id}` },
+  ]);
+  rows.push([
+    { text: '🎯 Автовыбор', callback_data: 'menu:best' },
+    { text: '⬅️ Меню', callback_data: 'menu:home' },
+  ]);
+
+  return {
+    text:
+      `<b>📊 Активные отслеживаемые сделки (${list.length})</b>\n\n` +
+      lines.join('\n\n') +
+      `\n\n<i>При достижении TP или SL бот автоматически закроет сделку и пришлёт скриншот выхода.</i>`,
+    reply_markup: { inline_keyboard: rows },
+  };
+}
+
+function buildBacktestKeyboard(st: TgUserCalcState) {
+  const bt = st.backtest;
+  const sl = st.input.stopLossPct;
+  const tp = st.input.takeProfitPct;
+  const btTfs: Timeframe[] = ['15m', '30m', '1h', '4h', '1d'];
+  const quickSyms = ['BTC/USDT', 'ETH/USDT', 'XAU/USD', 'EUR/USD', 'NVDA'];
+
+  return {
+    inline_keyboard: [
+      [
+        { text: bt.months === 3 ? '[📅 3 месяца]' : '📅 3 месяца', callback_data: 'bt:m:3' },
+        { text: bt.months === 6 ? '[📅 6 месяцев]' : '📅 6 месяцев', callback_data: 'bt:m:6' },
+      ],
+      btTfs.map((tf) => ({
+        text: tf === bt.timeframe ? `[${tf}]` : tf,
+        callback_data: `bt:tf:${tf}`,
+      })),
+      [4, 5, 6].map((lvl) => ({
+        text: lvl === bt.minScore ? `[От ${lvl}/9]` : `От ${lvl}/9`,
+        callback_data: `bt:min:${lvl}`,
+      })),
+      (['std', 'fast', 'slow'] as BacktestIndicatorPresetId[]).map((pid) => ({
+        text:
+          pid === bt.indicatorPreset
+            ? `[${BACKTEST_INDICATOR_PRESETS[pid].shortLabel}]`
+            : BACKTEST_INDICATOR_PRESETS[pid].shortLabel,
+        callback_data: `bt:ind:${pid}`,
+      })),
+      [
+        { text: sl === 1 && tp === 2 ? '[SL1/TP2%]' : '1/2%', callback_data: 'bt:rr:1:2' },
+        { text: sl === 2 && tp === 4 ? '[SL2/TP4%]' : '2/4%', callback_data: 'bt:rr:2:4' },
+        { text: sl === 2 && tp === 6 ? '[SL2/TP6%]' : '2/6%', callback_data: 'bt:rr:2:6' },
+        { text: sl === 3 && tp === 5 ? '[SL3/TP5%]' : '3/5%', callback_data: 'bt:rr:3:5' },
+      ],
+      quickSyms.map((sym) => ({
+        text: sym === bt.symbol ? `[${sym.split('/')[0]}]` : sym.split('/')[0],
+        callback_data: `bt:sym:${sym}`,
+      })),
+      [
+        { text: '⚡ Сравнить 6 пресетов', callback_data: 'bt:cmp' },
+        { text: '📸 График доходности', callback_data: 'bt:pic' },
+      ],
+      [
+        { text: '🧮 Калькулятор', callback_data: 'menu:calc' },
+        { text: '⬅️ Меню', callback_data: 'menu:home' },
+      ],
+    ],
+  };
 }
 
 function parseQuickPairCommand(rawText: string): { symbol: string; tf: Timeframe } | null {
@@ -2428,8 +3136,42 @@ function startTelegramBotPoller() {
       ]);
 
       await sendOrEdit(chatId, opts?.forceNow ? opts.messageId : undefined, alertText, {
-        inline_keyboard: keyboard,
+        inline_keyboard: [
+          [
+            {
+              text:
+                lead.pick.direction === 'BUY'
+                  ? `🟢 Войти ${lead.pick.symbol} ↑`
+                  : `🔴 Войти ${lead.pick.symbol} ↓`,
+              callback_data: `topen:${lead.pick.symbol}:${ib.timeframe}:${lead.pick.direction}`,
+            },
+            { text: '📸 График', callback_data: `chart:${lead.pick.symbol}:${ib.timeframe}` },
+          ],
+          ...keyboard,
+        ],
       });
+
+      if (st.sendChartScreenshots) {
+        const png = renderTradeChartPng({
+          symbol: lead.pick.symbol,
+          timeframe: ib.timeframe,
+          candles: lead.analysis.enriched,
+          mode: 'SIGNAL',
+          direction: lead.pick.direction,
+          entryPrice: lead.analysis.market.livePrice,
+          slPrice: lead.analysis.formatted.slPrice,
+          tpPrice: lead.analysis.formatted.tpPrice,
+          scoreLabel: `SCORE ${lead.pick.activeScore}/9`,
+        });
+        await tgSendPhoto(
+          token,
+          chatId,
+          png,
+          `📸 <b>${escapeTgHtml(lead.pick.symbol)} (${escapeTgHtml(ib.timeframe)})</b> · ${
+            lead.pick.direction === 'BUY' ? '🟢 ВВЕРХ' : '🔴 ВНИЗ'
+          } (${lead.pick.activeScore}/9)\nEMA9 / EMA21 / RSI(14) · Цена ${lead.analysis.market.livePrice.toFixed(4)}`
+        ).catch(() => {});
+      }
     } catch (err) {
       if (opts?.forceNow) {
         const msg =
@@ -2503,6 +3245,16 @@ function startTelegramBotPoller() {
       const keyboard: Array<Array<{ text: string; callback_data: string }>> = [];
       if (altButtons.length > 0) keyboard.push(altButtons);
       keyboard.push([
+        {
+          text:
+            bestPick.direction === 'BUY'
+              ? `🟢 Вход ${bestPick.symbol} ↑`
+              : `🔴 Вход ${bestPick.symbol} ↓`,
+          callback_data: `topen:${bestPick.symbol}:${activeTf}:${bestPick.direction}`,
+        },
+        { text: '📸 График EMA/RSI', callback_data: `chart:${bestPick.symbol}:${activeTf}` },
+      ]);
+      keyboard.push([
         { text: '1m', callback_data: `ana:${bestPick.symbol}:1m` },
         { text: '5m', callback_data: `ana:${bestPick.symbol}:5m` },
         { text: '15m', callback_data: `ana:${bestPick.symbol}:15m` },
@@ -2521,7 +3273,7 @@ function startTelegramBotPoller() {
       ]);
       keyboard.push([
         { text: '🔄 Обновить', callback_data: 'menu:best' },
-        { text: '📡 Рассылка', callback_data: 'menu:ideal' },
+        { text: '🧪 Тест 3–6м', callback_data: `bt:sym:${bestPick.symbol}` },
         { text: '⚙️ Настройки', callback_data: 'menu:settings' },
       ]);
 
@@ -2551,6 +3303,7 @@ function startTelegramBotPoller() {
       const sourceNote = formatMarketOriginLabel(market.source);
       const isWatchingThis =
         st.watch.enabled && st.watch.symbol === symbol && st.watch.timeframe === tf;
+      const openTrade = st.trackedTrades.find((t) => t.symbol === symbol);
       const leadHint = MINUTE_ALIGNED_TFS.has(tf)
         ? 'Нажмите «🔔 Заранее», чтобы бот присылал прогноз за ~15 сек до ближайшей минуты входа.'
         : 'Нажмите «🔔 Заранее», чтобы бот сам прислал прогноз за ~25 сек до новой свечи.';
@@ -2563,12 +3316,307 @@ function startTelegramBotPoller() {
         chatId,
         messageId,
         body,
-        buildAnalysisInlineKeyboard(symbol, tf, isWatchingThis)
+        buildAnalysisInlineKeyboard(symbol, tf, isWatchingThis, openTrade)
       );
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : 'Не удалось загрузить рыночные котировки';
       await sendOrEdit(chatId, undefined, `⚠️ ${escapeTgHtml(msg)}`, buildPairsKeyboard());
+    }
+  };
+
+  const handleSendChartSnapshot = async (
+    chatId: string,
+    symbol: string,
+    tf: Timeframe
+  ) => {
+    const st = getTgChatState(chatId);
+    try {
+      const { enriched, formatted, market } = await analyzePairForOutput(
+        symbol,
+        tf,
+        st.network,
+        st.input.stopLossPct / 100,
+        st.input.takeProfitPct / 100
+      );
+      const openTrade = st.trackedTrades.find((t) => t.symbol === symbol);
+      const dir: 'BUY' | 'SELL' =
+        openTrade?.direction ?? (formatted.verdict === 'DOWN' ? 'SELL' : 'BUY');
+      const png = renderTradeChartPng({
+        symbol,
+        timeframe: tf,
+        candles: enriched,
+        mode: openTrade ? 'ENTRY' : 'SIGNAL',
+        direction: dir,
+        entryPrice: openTrade?.entryPrice ?? market.livePrice,
+        entryTs: openTrade?.openedAtTs,
+        slPrice: openTrade?.slPrice ?? formatted.slPrice,
+        tpPrice: openTrade?.tpPrice ?? formatted.tpPrice,
+        scoreLabel: `SCORE ${formatted.activeScore}/9`,
+      });
+      const caption =
+        `📸 <b>${escapeTgHtml(symbol)} (${escapeTgHtml(tf)})</b> · Цена: <code>${market.livePrice.toFixed(4)}</code>\n` +
+        `EMA9 / EMA21 / RSI(14): ${formatted.indicators.rsi14 !== null ? formatted.indicators.rsi14.toFixed(1) : '—'}\n` +
+        `🎯 TP: <code>${(openTrade?.tpPrice ?? formatted.tpPrice).toFixed(4)}</code> · 🛑 SL: <code>${(openTrade?.slPrice ?? formatted.slPrice).toFixed(4)}</code>`;
+      await tgSendPhoto(
+        token,
+        chatId,
+        png,
+        caption,
+        buildAnalysisInlineKeyboard(
+          symbol,
+          tf,
+          st.watch.enabled && st.watch.symbol === symbol && st.watch.timeframe === tf,
+          openTrade
+        )
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Не удалось построить скриншот графика';
+      await sendOrEdit(chatId, undefined, `⚠️ ${escapeTgHtml(msg)}`);
+    }
+  };
+
+  const handleOpenTrackedTrade = async (
+    chatId: string,
+    symbol: string,
+    tf: Timeframe,
+    direction: 'BUY' | 'SELL'
+  ) => {
+    const st = getTgChatState(chatId);
+    const existing = st.trackedTrades.find((t) => t.symbol === symbol);
+    if (existing) {
+      const view = buildTrackedTradesView(chatId);
+      await sendOrEdit(
+        chatId,
+        undefined,
+        `ℹ️ Сделка по <b>${escapeTgHtml(symbol)}</b> уже открыта.\n\n${view.text}`,
+        view.reply_markup
+      );
+      return;
+    }
+
+    try {
+      const { enriched, market, formatted } = await analyzePairForOutput(
+        symbol,
+        tf,
+        st.network,
+        st.input.stopLossPct / 100,
+        st.input.takeProfitPct / 100
+      );
+      const entryPrice = market.livePrice;
+      const slPct = st.input.stopLossPct / 100;
+      const tpPct = st.input.takeProfitPct / 100;
+      const slPrice = direction === 'BUY' ? entryPrice * (1 - slPct) : entryPrice * (1 + slPct);
+      const tpPrice = direction === 'BUY' ? entryPrice * (1 + tpPct) : entryPrice * (1 - tpPct);
+      const alloc = calculateBalanceAllocation(st.input, entryPrice);
+      const trade: TgTrackedTrade = {
+        id: `tr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+        symbol,
+        timeframe: tf,
+        direction,
+        entryPrice,
+        slPrice,
+        tpPrice,
+        entryUsd: alloc.effectiveEntryUsdt,
+        openedAtTs: Date.now(),
+        lastCheckedTs: Date.now(),
+      };
+      st.trackedTrades.push(trade);
+      scheduleSaveTgChatStates();
+
+      const png = renderTradeChartPng({
+        symbol,
+        timeframe: tf,
+        candles: enriched,
+        mode: 'ENTRY',
+        direction,
+        entryPrice,
+        entryTs: trade.openedAtTs,
+        slPrice,
+        tpPrice,
+        scoreLabel: `IN $${trade.entryUsd.toFixed(2)}`,
+      });
+      const caption =
+        `📈 <b>ВХОД В СДЕЛКУ · ${escapeTgHtml(symbol)} (${escapeTgHtml(tf)})</b>\n` +
+        `Направление: ${direction === 'BUY' ? '🟢 ВВЕРХ (BUY)' : '🔴 ВНИЗ (SELL)'}\n` +
+        `💰 Вход: <code>${entryPrice.toFixed(4)}</code> · Объём: <b>$${trade.entryUsd.toFixed(2)}</b>\n` +
+        `🎯 TP: <code>${tpPrice.toFixed(4)}</code> (+$${alloc.potentialProfitUsdt.toFixed(2)})\n` +
+        `🛑 SL: <code>${slPrice.toFixed(4)}</code> (-$${alloc.riskUsdt.toFixed(2)})\n` +
+        `📐 EMA9/EMA21/RSI(14): ${formatted.indicators.rsi14 !== null ? formatted.indicators.rsi14.toFixed(1) : '—'}\n\n` +
+        `<i>Бот следит за ценой и пришлёт скриншот при выходе по TP/SL.</i>`;
+
+      await tgSendPhoto(token, chatId, png, caption, {
+        inline_keyboard: [
+          [
+            { text: '🔒 Закрыть сделку сейчас', callback_data: `tclose:${trade.id}` },
+            { text: '📸 Обновить график', callback_data: `chart:${symbol}:${tf}` },
+          ],
+          [
+            { text: '📊 Все сделки', callback_data: 'menu:trades' },
+            { text: '⬅️ Меню', callback_data: 'menu:home' },
+          ],
+        ],
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Не удалось открыть сделку';
+      await sendOrEdit(chatId, undefined, `⚠️ ${escapeTgHtml(msg)}`);
+    }
+  };
+
+  const handleCloseTrackedTrade = async (
+    chatId: string,
+    tradeId: string,
+    exitPriceOverride?: number,
+    closeReason = '🔒 Закрыто вручную'
+  ) => {
+    const st = getTgChatState(chatId);
+    const idx = st.trackedTrades.findIndex((t) => t.id === tradeId);
+    if (idx === -1) return;
+    const trade = st.trackedTrades[idx];
+    st.trackedTrades.splice(idx, 1);
+    scheduleSaveTgChatStates();
+
+    try {
+      const { enriched, market, formatted } = await analyzePairForOutput(
+        trade.symbol,
+        trade.timeframe,
+        st.network,
+        st.input.stopLossPct / 100,
+        st.input.takeProfitPct / 100
+      );
+      const exitPrice = exitPriceOverride ?? market.livePrice;
+      const movePct =
+        trade.direction === 'BUY'
+          ? (exitPrice - trade.entryPrice) / trade.entryPrice
+          : (trade.entryPrice - exitPrice) / trade.entryPrice;
+      const pnlPct = movePct * 100;
+      const pnlUsdt = trade.entryUsd * movePct;
+
+      const png = renderTradeChartPng({
+        symbol: trade.symbol,
+        timeframe: trade.timeframe,
+        candles: enriched,
+        mode: 'EXIT',
+        direction: trade.direction,
+        entryPrice: trade.entryPrice,
+        entryTs: trade.openedAtTs,
+        exitPrice,
+        exitTs: Date.now(),
+        slPrice: trade.slPrice,
+        tpPrice: trade.tpPrice,
+        pnlUsdt,
+        pnlPct,
+        scoreLabel: pnlUsdt >= 0 ? 'EXIT WIN' : 'EXIT LOSS',
+      });
+      const sign = pnlUsdt >= 0 ? '+' : '';
+      const emoji = pnlUsdt >= 0 ? '✅' : '❌';
+      const caption =
+        `${emoji} <b>ВЫХОД ИЗ СДЕЛКИ · ${escapeTgHtml(trade.symbol)} (${escapeTgHtml(trade.timeframe)})</b>\n` +
+        `Причина: <b>${escapeTgHtml(closeReason)}</b>\n` +
+        `Вход: <code>${trade.entryPrice.toFixed(4)}</code> → Выход: <code>${exitPrice.toFixed(4)}</code>\n` +
+        `💵 <b>Результат:</b> ${sign}$${pnlUsdt.toFixed(2)} (${sign}${pnlPct.toFixed(2)}%)\n` +
+        `📐 RSI(14): ${formatted.indicators.rsi14 !== null ? formatted.indicators.rsi14.toFixed(1) : '—'}`;
+
+      await tgSendPhoto(token, chatId, png, caption, {
+        inline_keyboard: [
+          [
+            { text: `🔄 Новый анализ ${trade.symbol}`, callback_data: `ana:${trade.symbol}:${trade.timeframe}` },
+            { text: '🧪 Тест 3–6м', callback_data: `bt:sym:${trade.symbol}` },
+          ],
+          [
+            { text: '📊 Сделки', callback_data: 'menu:trades' },
+            { text: '⬅️ Меню', callback_data: 'menu:home' },
+          ],
+        ],
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Сделка закрыта, но не удалось загрузить график';
+      await sendOrEdit(chatId, undefined, `ℹ️ ${escapeTgHtml(msg)}`, buildMainMenuKeyboard());
+    }
+  };
+
+  const handleBacktestRequest = async (
+    chatId: string,
+    messageId: number | undefined,
+    action: 'run' | 'cmp' | 'pic' = 'run'
+  ) => {
+    const st = getTgChatState(chatId);
+    const bt = st.backtest;
+    try {
+      const hist = await fetchHistoricalKlines(bt.symbol, bt.timeframe, st.network, bt.months);
+      const baseParams = {
+        symbol: bt.symbol,
+        timeframe: (bt.timeframe === '1m' || bt.timeframe === '5m' ? '15m' : bt.timeframe) as Timeframe,
+        months: bt.months,
+        minScore: bt.minScore,
+        indicatorPreset: bt.indicatorPreset,
+        calcInput: st.input,
+      };
+      const res = runHistoryBacktest(hist.candles, baseParams);
+
+      if (action === 'pic') {
+        const png = renderBacktestChartPng({
+          symbol: res.symbol,
+          timeframe: res.timeframe,
+          monthsLabel: `${bt.months}M`,
+          startBalance: res.startBalance,
+          endBalance: res.endBalance,
+          winRatePct: res.winRatePct,
+          totalTrades: res.totalTrades,
+          equityCurve: res.equityCurve,
+        });
+        const sign = res.netProfitUsdt >= 0 ? '+' : '';
+        await tgSendPhoto(
+          token,
+          chatId,
+          png,
+          `📈 <b>График теста ${escapeTgHtml(res.symbol)} (${escapeTgHtml(res.timeframe)}, ${bt.months} мес)</b>\n` +
+            `Баланс: $${res.startBalance.toFixed(2)} → <b>$${res.endBalance.toFixed(2)}</b> (${sign}${res.netProfitPct.toFixed(1)}%)\n` +
+            `Сделок: ${res.totalTrades} · Win Rate: <b>${res.winRatePct.toFixed(1)}%</b>`,
+          buildBacktestKeyboard(st)
+        );
+        return;
+      }
+
+      if (action === 'cmp') {
+        const rows = runPresetComparison(hist.candles, baseParams);
+        const lines = rows.map((r, i) => {
+          const s = r.result.netProfitPct >= 0 ? '+' : '';
+          return (
+            `${i + 1}. <b>${escapeTgHtml(r.title)}</b>\n` +
+            `   WR <b>${r.result.winRatePct.toFixed(1)}%</b> (${r.result.wins}/${r.result.totalTrades}) · Прибыль <b>${s}${r.result.netProfitPct.toFixed(1)}%</b> ($${r.result.endBalance.toFixed(2)}) · DD ${r.result.maxDrawdownPct.toFixed(1)}%`
+          );
+        });
+        const cmpText =
+          `⚡ <b>СРАВНЕНИЕ ПРЕСЕТОВ НА ИСТОРИИ (${escapeTgHtml(res.symbol)}, ${escapeTgHtml(res.timeframe)}, ${res.actualDaysCovered} дн.)</b>\n` +
+          `<i>Старт: $${res.startBalance.toFixed(2)} · Загружено ${res.candlesCount} свечей</i>\n\n` +
+          lines.join('\n\n') +
+          `\n\n<i>Переключайте кнопки ниже — пересчёт идёт мгновенно.</i>`;
+        await sendOrEdit(chatId, messageId, cmpText, buildBacktestKeyboard(st));
+        return;
+      }
+
+      const sign = res.netProfitUsdt >= 0 ? '+' : '';
+      const coverageNote =
+        res.actualDaysCovered < bt.months * 25
+          ? ` (доступно ${res.actualDaysCovered} дн. на этом ТФ)`
+          : ` (${res.actualDaysCovered} дн.)`;
+
+      const text =
+        `🧪 <b>ТЕСТ НА ИСТОРИИ · ${escapeTgHtml(res.symbol)} (${escapeTgHtml(res.timeframe)})</b>\n` +
+        `📅 <b>Период:</b> ${bt.months} мес${coverageNote} · ${res.candlesCount} свечей\n` +
+        `📐 <b>Индикаторы:</b> ${escapeTgHtml(res.indicatorLabel)}\n` +
+        `🎯 <b>Фильтр:</b> От ${bt.minScore}/9 · SL ${st.input.stopLossPct}% / TP ${st.input.takeProfitPct}%\n\n` +
+        `📊 <b>Всего сделок:</b> ${res.totalTrades} (✅ ${res.wins} / ❌ ${res.losses})\n` +
+        `🏆 <b>Проходимость (Win Rate):</b> <b>${res.winRatePct.toFixed(1)}%</b>\n` +
+        `💼 <b>Баланс:</b> $${res.startBalance.toFixed(2)} → <b>$${res.endBalance.toFixed(2)}</b> (${sign}$${res.netProfitUsdt.toFixed(2)} / ${sign}${res.netProfitPct.toFixed(1)}%)\n` +
+        `⚖️ <b>Profit Factor:</b> ${res.profitFactor.toFixed(2)} · <b>Макс. просадка:</b> -${res.maxDrawdownPct.toFixed(1)}%\n\n` +
+        `<i>Меняйте период, ТФ, силу, EMA/RSI или SL/TP кнопками ниже — результат обновится сразу. Другой актив: /bt XAU</i>`;
+
+      await sendOrEdit(chatId, messageId, text, buildBacktestKeyboard(st));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Не удалось загрузить историю для теста';
+      await sendOrEdit(chatId, messageId, `⚠️ ${escapeTgHtml(msg)}`, buildBacktestKeyboard(st));
     }
   };
 
@@ -2588,12 +3636,13 @@ function startTelegramBotPoller() {
       const lower = rawText.toLowerCase();
 
       if (lower === '/start' || lower === '/menu' || lower === 'меню' || lower === 'старт') {
+        getTgChatState(chatId).awaitingInput = null;
         await tgApiCall(token, 'sendMessage', {
           chat_id: chatId,
           text:
             `<b>Sober Trade · Аналитика Binance, Bybit и Yahoo Finance</b>\n\n` +
-            `Выберите категорию активов для анализа, включите <b>📡 Рассылку идеальных сделок</b> или настройте категорию для <b>🎯 Автовыбора</b> в <b>⚙️ Настройках</b>.\n\n` +
-            `<i>Команды: /settings (настройки), /ideal (рассылка), /pairs (выбор пар), /best (лучшая сейчас), либо просто BTC 1m, EURUSD 5m, XAU 15m.</i>`,
+            `Выберите категорию активов, включите <b>📡 Рассылку</b>, проверьте стратегию на истории за <b>🧪 3–6 мес</b> или рассчитайте депозит от <b>$${MIN_BALANCE_USD}</b>.\n\n` +
+            `<i>Команды: /calc (баланс), /backtest или /bt BTC (тест 3–6 мес), /settings, /ideal, /best, либо BTC 1m, XAU 15m.</i>`,
           parse_mode: 'HTML',
           reply_markup: buildMainMenuKeyboard(),
         });
@@ -2601,22 +3650,100 @@ function startTelegramBotPoller() {
       }
 
       if (lower.startsWith('/calc')) {
+        const st = getTgChatState(chatId);
+        st.awaitingInput = null;
         const parts = rawText
           .split(/\s+/)
           .slice(1)
-          .map((n) => Number(n.replace(',', '.')));
-        const st = getTgChatState(chatId);
-        if (Number.isFinite(parts[0]) && parts[0] > 0) st.input.balance = clamp(parts[0], 10, 10_000_000);
+          .map((n) => Number(n.replace(/[$,]/g, (m) => (m === ',' ? '.' : ''))));
+        if (parts.length > 0 && Number.isFinite(parts[0])) {
+          if (parts[0] < MIN_BALANCE_USD) {
+            await tgApiCall(token, 'sendMessage', {
+              chat_id: chatId,
+              text: `⚠️ Минимальный баланс для расчёта — <b>$${MIN_BALANCE_USD}</b>.\nПример: <code>/calc 10</code> или <code>/calc 150 60 3 2 2 4</code>`,
+              parse_mode: 'HTML',
+            });
+            return;
+          }
+          st.input.balance = clamp(parts[0], MIN_BALANCE_USD, 10_000_000);
+        }
         if (Number.isFinite(parts[1])) st.input.workingSharePct = clamp(parts[1], 20, 100);
         if (Number.isFinite(parts[2])) st.input.maxTrades = Math.round(clamp(parts[2], 1, 10));
         if (Number.isFinite(parts[3])) st.input.riskPct = clamp(parts[3], 0.2, 20);
         if (Number.isFinite(parts[4])) st.input.stopLossPct = clamp(parts[4], 0.5, 25);
         if (Number.isFinite(parts[5])) st.input.takeProfitPct = clamp(parts[5], 0.5, 50);
+        scheduleSaveTgChatStates();
 
         const calcView = buildCalcReply(chatId);
         await tgApiCall(token, 'sendMessage', {
           chat_id: chatId,
           text: calcView.text,
+          parse_mode: 'HTML',
+          reply_markup: calcView.reply_markup,
+        });
+        return;
+      }
+
+      if (lower.startsWith('/backtest') || lower.startsWith('/bt') || lower === 'тест') {
+        const st = getTgChatState(chatId);
+        st.awaitingInput = null;
+        const argText = rawText.replace(/^\/?(backtest|bt|тест)\s*/i, '').trim();
+        if (argText) {
+          const parsed = parseQuickPairCommand(argText);
+          if (parsed) {
+            st.backtest.symbol = parsed.symbol;
+            if (parsed.tf !== '1m' && parsed.tf !== '5m') st.backtest.timeframe = parsed.tf;
+          }
+          if (/\b6m\b|6\s*мес/i.test(argText)) st.backtest.months = 6;
+          if (/\b3m\b|3\s*мес/i.test(argText)) st.backtest.months = 3;
+          scheduleSaveTgChatStates();
+        }
+        await handleBacktestRequest(chatId, undefined, 'run');
+        return;
+      }
+
+      if (lower === '/trades' || lower === 'сделки') {
+        const view = buildTrackedTradesView(chatId);
+        await tgApiCall(token, 'sendMessage', {
+          chat_id: chatId,
+          text: view.text,
+          parse_mode: 'HTML',
+          reply_markup: view.reply_markup,
+        });
+        return;
+      }
+
+      const stForInput = getTgChatState(chatId);
+      if (stForInput.awaitingInput === 'calc_balance') {
+        if (lower === 'отмена' || lower === 'cancel') {
+          stForInput.awaitingInput = null;
+          const calcView = buildCalcReply(chatId);
+          await tgApiCall(token, 'sendMessage', {
+            chat_id: chatId,
+            text: calcView.text,
+            parse_mode: 'HTML',
+            reply_markup: calcView.reply_markup,
+          });
+          return;
+        }
+        const cleanedNum = Number(rawText.replace(/[$€₽\s]/g, '').replace(',', '.'));
+        if (!Number.isFinite(cleanedNum) || cleanedNum < MIN_BALANCE_USD) {
+          await tgApiCall(token, 'sendMessage', {
+            chat_id: chatId,
+            text:
+              `⚠️ Введите корректную сумму от <b>$${MIN_BALANCE_USD}</b> и выше (например: <code>15</code>, <code>75.5</code> или <code>250</code>).\n` +
+              `<i>Для отмены напишите «отмена».</i>`,
+            parse_mode: 'HTML',
+          });
+          return;
+        }
+        stForInput.input.balance = clamp(cleanedNum, MIN_BALANCE_USD, 10_000_000);
+        stForInput.awaitingInput = null;
+        scheduleSaveTgChatStates();
+        const calcView = buildCalcReply(chatId);
+        await tgApiCall(token, 'sendMessage', {
+          chat_id: chatId,
+          text: `✅ Установлен баланс <b>$${stForInput.input.balance.toFixed(2)}</b>\n\n${calcView.text}`,
           parse_mode: 'HTML',
           reply_markup: calcView.reply_markup,
         });
@@ -2727,6 +3854,14 @@ function startTelegramBotPoller() {
         ? `Загружаю свечи ${data.split(':')[1]} (${data.split(':')[2]})...`
         : data === 'menu:best' || data === 'idl:now' || data.startsWith('best:cat:')
         ? 'Ищу идеальную сделку...'
+        : data.startsWith('chart:')
+        ? 'Рисую график с EMA/RSI...'
+        : data.startsWith('topen:')
+        ? 'Фиксирую вход и делаю скриншот...'
+        : data.startsWith('tclose:')
+        ? 'Закрываю сделку и делаю скриншот выхода...'
+        : data === 'menu:bt' || data.startsWith('bt:')
+        ? 'Прогоняю историю за 3–6 мес...'
         : data.startsWith('watch:on:')
         ? 'Автопрогноз до ближайшей минуты входа включён!'
         : data === 'watch:off'
@@ -2740,10 +3875,11 @@ function startTelegramBotPoller() {
       if (!chatId || !data) return;
 
       if (data === 'menu:home') {
+        getTgChatState(chatId).awaitingInput = null;
         await sendOrEdit(
           chatId,
           messageId,
-          `<b>Sober Trade · Главное меню</b>\n\nВыберите категорию активов, запустите поиск или откройте ⚙️ Настройки.`,
+          `<b>Sober Trade · Главное меню</b>\n\nВыберите категорию активов, запустите поиск, тест на истории 3–6 мес или откройте ⚙️ Настройки.`,
           buildMainMenuKeyboard()
         );
       } else if (data === 'menu:best') {
@@ -2757,6 +3893,12 @@ function startTelegramBotPoller() {
           await handleBestSetupRequest(chatId, messageId, undefined, scopeRaw);
         }
       } else if (data === 'menu:settings') {
+        const view = buildSettingsView(chatId);
+        await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+      } else if (data === 'set:chart:tog') {
+        const st = getTgChatState(chatId);
+        st.sendChartScreenshots = !st.sendChartScreenshots;
+        scheduleSaveTgChatStates();
         const view = buildSettingsView(chatId);
         await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
       } else if (data.startsWith('set:scope:')) {
@@ -2796,6 +3938,82 @@ function startTelegramBotPoller() {
           scheduleSaveTgChatStates();
           const view = buildSettingsView(chatId);
           await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+        }
+      } else if (data === 'menu:trades') {
+        const view = buildTrackedTradesView(chatId);
+        await sendOrEdit(chatId, messageId, view.text, view.reply_markup);
+      } else if (data.startsWith('chart:')) {
+        const [, symbol, tfRaw] = data.split(':');
+        const tf = tfRaw as Timeframe;
+        if (INSTRUMENT_MAP.has(symbol) && ALLOWED_TIMEFRAMES.has(tf)) {
+          await handleSendChartSnapshot(chatId, symbol, tf);
+        }
+      } else if (data.startsWith('topen:')) {
+        const [, symbol, tfRaw, dirRaw] = data.split(':');
+        const tf = tfRaw as Timeframe;
+        if (
+          INSTRUMENT_MAP.has(symbol) &&
+          ALLOWED_TIMEFRAMES.has(tf) &&
+          (dirRaw === 'BUY' || dirRaw === 'SELL')
+        ) {
+          await handleOpenTrackedTrade(chatId, symbol, tf, dirRaw);
+        }
+      } else if (data.startsWith('tclose:')) {
+        const tradeId = data.slice(7);
+        await handleCloseTrackedTrade(chatId, tradeId, undefined, '🔒 Закрыто вручную');
+      } else if (data === 'menu:bt' || data === 'bt:run') {
+        await handleBacktestRequest(chatId, messageId, 'run');
+      } else if (data === 'bt:cmp') {
+        await handleBacktestRequest(chatId, messageId, 'cmp');
+      } else if (data === 'bt:pic') {
+        await handleBacktestRequest(chatId, messageId, 'pic');
+      } else if (data === 'bt:m:3' || data === 'bt:m:6') {
+        const st = getTgChatState(chatId);
+        st.backtest.months = data === 'bt:m:6' ? 6 : 3;
+        scheduleSaveTgChatStates();
+        await handleBacktestRequest(chatId, messageId, 'run');
+      } else if (data.startsWith('bt:tf:')) {
+        const tf = data.slice(6) as Timeframe;
+        if (ALLOWED_TIMEFRAMES.has(tf)) {
+          const st = getTgChatState(chatId);
+          st.backtest.timeframe = tf;
+          scheduleSaveTgChatStates();
+          await handleBacktestRequest(chatId, messageId, 'run');
+        }
+      } else if (data.startsWith('bt:min:')) {
+        const lvl = Number(data.slice(7));
+        if (lvl === 4 || lvl === 5 || lvl === 6) {
+          const st = getTgChatState(chatId);
+          st.backtest.minScore = lvl;
+          scheduleSaveTgChatStates();
+          await handleBacktestRequest(chatId, messageId, 'run');
+        }
+      } else if (data.startsWith('bt:ind:')) {
+        const presetId = data.slice(7) as BacktestIndicatorPresetId;
+        if (presetId === 'std' || presetId === 'fast' || presetId === 'slow') {
+          const st = getTgChatState(chatId);
+          st.backtest.indicatorPreset = presetId;
+          scheduleSaveTgChatStates();
+          await handleBacktestRequest(chatId, messageId, 'run');
+        }
+      } else if (data.startsWith('bt:rr:')) {
+        const [, , slRaw, tpRaw] = data.split(':');
+        const sl = Number(slRaw);
+        const tp = Number(tpRaw);
+        if (Number.isFinite(sl) && Number.isFinite(tp) && sl > 0 && tp > 0) {
+          const st = getTgChatState(chatId);
+          st.input.stopLossPct = sl;
+          st.input.takeProfitPct = tp;
+          scheduleSaveTgChatStates();
+          await handleBacktestRequest(chatId, messageId, 'run');
+        }
+      } else if (data.startsWith('bt:sym:')) {
+        const sym = data.slice(7);
+        if (INSTRUMENT_MAP.has(sym)) {
+          const st = getTgChatState(chatId);
+          st.backtest.symbol = sym;
+          scheduleSaveTgChatStates();
+          await handleBacktestRequest(chatId, messageId, 'run');
         }
       } else if (data === 'menu:ideal') {
         const view = buildIdealBroadcastView(chatId);
@@ -2935,12 +4153,26 @@ function startTelegramBotPoller() {
           );
         }
       } else if (data === 'menu:calc') {
+        getTgChatState(chatId).awaitingInput = null;
         const calcView = buildCalcReply(chatId);
         await sendOrEdit(chatId, messageId, calcView.text, calcView.reply_markup);
+      } else if (data === 'calc_custom') {
+        const st = getTgChatState(chatId);
+        st.awaitingInput = 'calc_balance';
+        await sendOrEdit(
+          chatId,
+          messageId,
+          `✏️ <b>Введите сумму вашего баланса в долларах</b>\n\nМинимальная сумма: <b>$${MIN_BALANCE_USD}</b> (например, напишите <code>15</code>, <code>50</code> или <code>250</code>).\n<i>Для отмены напишите «отмена».</i>`,
+          {
+            inline_keyboard: [[{ text: '⬅️ Назад в калькулятор', callback_data: 'menu:calc' }]],
+          }
+        );
       } else if (data.startsWith('calc_bal:')) {
         const bal = Number(data.split(':')[1]);
-        if (Number.isFinite(bal) && bal > 0) {
-          getTgChatState(chatId).input.balance = bal;
+        if (Number.isFinite(bal) && bal >= MIN_BALANCE_USD) {
+          const st = getTgChatState(chatId);
+          st.input.balance = bal;
+          st.awaitingInput = null;
           scheduleSaveTgChatStates();
         }
         const calcView = buildCalcReply(chatId);
@@ -2949,6 +4181,22 @@ function startTelegramBotPoller() {
         const share = Number(data.split(':')[1]);
         if (Number.isFinite(share)) {
           getTgChatState(chatId).input.workingSharePct = clamp(share, 20, 100);
+          scheduleSaveTgChatStates();
+        }
+        const calcView = buildCalcReply(chatId);
+        await sendOrEdit(chatId, messageId, calcView.text, calcView.reply_markup);
+      } else if (data.startsWith('calc_slots:')) {
+        const slots = Number(data.split(':')[1]);
+        if (Number.isFinite(slots)) {
+          getTgChatState(chatId).input.maxTrades = Math.round(clamp(slots, 1, 10));
+          scheduleSaveTgChatStates();
+        }
+        const calcView = buildCalcReply(chatId);
+        await sendOrEdit(chatId, messageId, calcView.text, calcView.reply_markup);
+      } else if (data.startsWith('calc_risk:')) {
+        const risk = Number(data.split(':')[1]);
+        if (Number.isFinite(risk)) {
+          getTgChatState(chatId).input.riskPct = clamp(risk, 0.2, 20);
           scheduleSaveTgChatStates();
         }
         const calcView = buildCalcReply(chatId);
@@ -2993,6 +4241,8 @@ function startTelegramBotPoller() {
     }
   };
 
+  const activeTradeChecks = new Set<string>();
+
   watchInterval = setInterval(() => {
     if (stopped) return;
     const nowMs = Date.now();
@@ -3010,7 +4260,7 @@ function startTelegramBotPoller() {
           st.watch.lastNotifiedTargetTs = nextStart;
           (async () => {
             try {
-              const { formatted, market } = await analyzePairForOutput(
+              const { formatted, market, enriched } = await analyzePairForOutput(
                 st.watch.symbol,
                 tf,
                 st.network,
@@ -3030,8 +4280,34 @@ function startTelegramBotPoller() {
                 chatId,
                 undefined,
                 alertText,
-                buildAnalysisInlineKeyboard(st.watch.symbol, tf, true)
+                buildAnalysisInlineKeyboard(
+                  st.watch.symbol,
+                  tf,
+                  true,
+                  st.trackedTrades.find((t) => t.symbol === st.watch.symbol)
+                )
               );
+              if (st.sendChartScreenshots && formatted.verdict !== 'NEUTRAL') {
+                const png = renderTradeChartPng({
+                  symbol: st.watch.symbol,
+                  timeframe: tf,
+                  candles: enriched,
+                  mode: 'SIGNAL',
+                  direction: formatted.verdict === 'UP' ? 'BUY' : 'SELL',
+                  entryPrice: market.livePrice,
+                  slPrice: formatted.slPrice,
+                  tpPrice: formatted.tpPrice,
+                  scoreLabel: `SCORE ${formatted.activeScore}/9`,
+                });
+                await tgSendPhoto(
+                  token,
+                  chatId,
+                  png,
+                  `📸 <b>${escapeTgHtml(st.watch.symbol)} (${escapeTgHtml(tf)})</b> · ${
+                    formatted.verdict === 'UP' ? '🟢 ВВЕРХ' : '🔴 ВНИЗ'
+                  } (${formatted.activeScore}/9)`
+                ).catch(() => {});
+              }
             } catch (err) {
               console.error('Telegram pre-candle alert error:', err);
             }
@@ -3051,6 +4327,35 @@ function startTelegramBotPoller() {
         if (msLeft <= leadMs && msLeft > 2_000 && st.idealBroadcast.lastScanKey !== nextBucket) {
           st.idealBroadcast.lastScanKey = nextBucket;
           runIdealBroadcastScan(chatId, { forceNow: false }).catch(() => {});
+        }
+      }
+
+      if (st.trackedTrades.length > 0) {
+        for (const tr of [...st.trackedTrades]) {
+          if (nowMs - (tr.lastCheckedTs ?? 0) < 12_000) continue;
+          if (activeTradeChecks.has(tr.id)) continue;
+          tr.lastCheckedTs = nowMs;
+          activeTradeChecks.add(tr.id);
+          fetchMarketKlines(tr.symbol, tr.timeframe, st.network, 90)
+            .then(async (mkt) => {
+              const cp = mkt.livePrice;
+              if (!Number.isFinite(cp) || cp <= 0) return;
+              let hitReason: string | null = null;
+              if (tr.direction === 'BUY') {
+                if (cp <= tr.slPrice) hitReason = '🛑 Стоп-лосс (SL)';
+                else if (cp >= tr.tpPrice) hitReason = '🎯 Тейк-профит (TP)';
+              } else {
+                if (cp >= tr.slPrice) hitReason = '🛑 Стоп-лосс (SL)';
+                else if (cp <= tr.tpPrice) hitReason = '🎯 Тейк-профит (TP)';
+              }
+              if (hitReason) {
+                await handleCloseTrackedTrade(chatId, tr.id, cp, hitReason);
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              activeTradeChecks.delete(tr.id);
+            });
         }
       }
     }
@@ -3312,6 +4617,94 @@ async function startServer() {
             ? err.message
             : 'Не удалось просканировать рынок для автовыбора сделки',
       });
+    }
+  });
+
+  app.get('/api/backtest', async (req, res) => {
+    const rawSymbol = String(req.query.symbol ?? 'BTC/USDT');
+    const rawTf = String(req.query.timeframe ?? '1h') as Timeframe;
+    const rawNetwork = String(req.query.network ?? '');
+    const feed: FeedSource =
+      rawNetwork === 'bybit'
+        ? 'bybit'
+        : rawNetwork === 'testnet'
+        ? 'testnet'
+        : 'spot';
+    const months: 3 | 6 = Number(req.query.months) === 6 ? 6 : 3;
+    const minScore = [4, 5, 6].includes(Number(req.query.minScore)) ? Number(req.query.minScore) : 5;
+    const presetRaw = String(req.query.preset ?? 'std') as BacktestIndicatorPresetId;
+    const indicatorPreset: BacktestIndicatorPresetId =
+      presetRaw === 'fast' || presetRaw === 'slow' ? presetRaw : 'std';
+    const balance = Math.max(MIN_BALANCE_USD, Number(req.query.balance) || 100);
+    const stopLossPct = clamp(Number(req.query.sl) || 2, 0.5, 25);
+    const takeProfitPct = clamp(Number(req.query.tp) || 4, 0.5, 50);
+
+    if (!INSTRUMENT_MAP.has(rawSymbol)) {
+      res.status(400).json({ error: 'Неподдерживаемый торговый инструмент' });
+      return;
+    }
+    if (!ALLOWED_TIMEFRAMES.has(rawTf)) {
+      res.status(400).json({ error: 'Неподдерживаемый таймфрейм' });
+      return;
+    }
+
+    try {
+      const hist = await fetchHistoricalKlines(rawSymbol, rawTf, feed, months);
+      const effectiveTf: Timeframe = rawTf === '1m' || rawTf === '5m' ? '15m' : rawTf;
+      const params = {
+        symbol: rawSymbol,
+        timeframe: effectiveTf,
+        months,
+        minScore,
+        indicatorPreset,
+        calcInput: {
+          balance,
+          workingSharePct: 60,
+          maxTrades: 3,
+          riskPct: 2,
+          stopLossPct,
+          takeProfitPct,
+        },
+      };
+      const result = runHistoryBacktest(hist.candles, params);
+      const presets = runPresetComparison(hist.candles, params).map((r) => ({
+        title: r.title,
+        winRatePct: r.result.winRatePct,
+        netProfitPct: r.result.netProfitPct,
+        totalTrades: r.result.totalTrades,
+      }));
+      res.json({ result, presets });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Ошибка тестирования на истории',
+      });
+    }
+  });
+
+  app.get('/api/chart', async (req, res) => {
+    const rawSymbol = String(req.query.symbol ?? 'BTC/USDT');
+    const rawTf = String(req.query.timeframe ?? '15m') as Timeframe;
+    if (!INSTRUMENT_MAP.has(rawSymbol) || !ALLOWED_TIMEFRAMES.has(rawTf)) {
+      res.status(400).json({ error: 'Invalid symbol or timeframe' });
+      return;
+    }
+    try {
+      const { enriched, formatted, market } = await analyzePairForOutput(rawSymbol, rawTf, 'spot');
+      const png = renderTradeChartPng({
+        symbol: rawSymbol,
+        timeframe: rawTf,
+        candles: enriched,
+        mode: 'SIGNAL',
+        direction: formatted.verdict === 'DOWN' ? 'SELL' : 'BUY',
+        entryPrice: market.livePrice,
+        slPrice: formatted.slPrice,
+        tpPrice: formatted.tpPrice,
+        scoreLabel: `SCORE ${formatted.activeScore}/9`,
+      });
+      res.setHeader('Content-Type', 'image/png');
+      res.send(png);
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Chart render error' });
     }
   });
 
