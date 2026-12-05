@@ -3,7 +3,6 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
 import {
   calcIndicators,
   calcPositionSize,
@@ -526,7 +525,10 @@ async function fetchYahooKlines(
   throw new Error(`Не удалось загрузить котировки ${yahooSymbol} (${lastErrMessage}).`);
 }
 
-async function fetchMarketKlines(
+const marketKlineCache = new Map<string, { data: MarketFetchResult; expiresAt: number }>();
+const inflightMarketFetches = new Map<string, Promise<MarketFetchResult>>();
+
+async function fetchMarketKlinesUncached(
   symbol: string,
   timeframe: Timeframe,
   preferredFeed: FeedSource,
@@ -569,6 +571,46 @@ async function fetchMarketKlines(
   }
 
   throw new Error(`Нет доступного источника котировок для ${symbol}`);
+}
+
+async function fetchMarketKlines(
+  symbol: string,
+  timeframe: Timeframe,
+  preferredFeed: FeedSource,
+  limit = 150
+): Promise<MarketFetchResult> {
+  const key = `${symbol}:${timeframe}:${preferredFeed}:${limit}`;
+  const now = Date.now();
+  const cached = marketKlineCache.get(key);
+  if (cached && cached.expiresAt > now) {
+    return cached.data;
+  }
+
+  const existing = inflightMarketFetches.get(key);
+  if (existing) {
+    return existing;
+  }
+
+  const ttlMs = timeframe === '1m' || timeframe === '5m' || timeframe === '15m' ? 12_000 : 25_000;
+  const reqPromise = fetchMarketKlinesUncached(symbol, timeframe, preferredFeed, limit)
+    .then((data) => {
+      if (marketKlineCache.size > 150) {
+        for (const [k, v] of marketKlineCache.entries()) {
+          if (v.expiresAt <= Date.now()) marketKlineCache.delete(k);
+        }
+        if (marketKlineCache.size > 150) {
+          marketKlineCache.clear();
+        }
+      }
+      marketKlineCache.set(key, { data, expiresAt: Date.now() + ttlMs });
+      return data;
+    })
+    .finally(() => {
+      inflightMarketFetches.delete(key);
+    });
+
+  inflightMarketFetches.set(key, reqPromise);
+  return reqPromise;
 }
 
 async function fetchLatestPrice(
@@ -1180,6 +1222,8 @@ function buildRollingCandlesFromOneMinute(candles1m: Candle[], spanMinutes: numb
   return rolling;
 }
 
+const closed1mMarketCache = new Map<string, number>();
+
 async function analyzePairForOutput(
   symbol: string,
   timeframe: Timeframe,
@@ -1193,7 +1237,8 @@ async function analyzePairForOutput(
   let isRollingMinute = false;
   let rollingNextMinuteStart = 0;
 
-  if (rollingSpan) {
+  const closedSkipUntil = closed1mMarketCache.get(symbol) ?? 0;
+  if (rollingSpan && Date.now() >= closedSkipUntil) {
     try {
       const reqLimit = rollingSpan === 5 ? 450 : rollingSpan === 15 ? 900 : 1000;
       const m1 = await fetchMarketKlines(symbol, '1m', feed, reqLimit);
@@ -1218,6 +1263,8 @@ async function analyzePairForOutput(
           const clockNextMin = Math.floor(nowMs / 60_000) * 60_000 + 60_000;
           rollingNextMinuteStart = Math.max(clockNextMin, last1m.ts + 60_000);
         }
+      } else if (!isLiveNow) {
+        closed1mMarketCache.set(symbol, nowMs + 180_000);
       }
     } catch {
       // Fall back to standard exchange candles below
@@ -1350,7 +1397,7 @@ async function evaluateIdealMarketSetups(
 
   const scanList = targetInstruments.length > 0 ? targetInstruments : MARKET_INSTRUMENTS;
 
-  const results = await mapWithConcurrency(scanList, 10, async (inst) => {
+  const results = await mapWithConcurrency(scanList, 6, async (inst) => {
     const analysis = await analyzePairForOutput(
       inst.symbol,
       timeframe,
@@ -1498,13 +1545,22 @@ async function tgApiCall<T = unknown>(
       body: JSON.stringify(payload ?? {}),
       signal: controller.signal,
     });
-    return (await resp.json()) as {
-      ok: boolean;
-      error_code?: number;
-      result?: T;
-      description?: string;
-      parameters?: { retry_after?: number };
-    };
+    const rawText = await resp.text();
+    try {
+      return JSON.parse(rawText) as {
+        ok: boolean;
+        error_code?: number;
+        result?: T;
+        description?: string;
+        parameters?: { retry_after?: number };
+      };
+    } catch {
+      return {
+        ok: false,
+        error_code: resp.status || 502,
+        description: rawText.slice(0, 180) || `HTTP ${resp.status}`,
+      };
+    }
   } finally {
     clearTimeout(timer);
     if (externalSignal) {
@@ -2038,80 +2094,86 @@ function startTelegramBotPoller() {
     text: string,
     reply_markup?: Record<string, unknown>
   ) => {
-    if (messageId) {
-      let edited = await tgApiCall(token, 'editMessageText', {
-        chat_id: chatId,
-        message_id: messageId,
-        text,
-        parse_mode: 'HTML',
-        reply_markup,
-      });
-      if (edited.error_code === 429) {
-        const waitMs = Math.min(5000, Math.max(1000, (edited.parameters?.retry_after ?? 1) * 1000));
-        await new Promise((r) => setTimeout(r, waitMs));
-        edited = await tgApiCall(token, 'editMessageText', {
+    try {
+      if (messageId) {
+        let edited = await tgApiCall(token, 'editMessageText', {
           chat_id: chatId,
           message_id: messageId,
           text,
           parse_mode: 'HTML',
           reply_markup,
         });
-      }
-      if (edited.ok || edited.description?.includes('message is not modified')) {
-        tgPollerDiag.lastSendOkAt = formatTimestamp();
-        tgPollerDiag.lastSendError = null;
-        return;
-      }
-      tgPollerDiag.lastSendError = `${edited.error_code ?? ''}: ${edited.description ?? 'edit failed'}`;
-      console.error('Telegram editMessageText error:', edited.error_code, edited.description);
-      if (edited.description?.includes("can't parse entities")) {
-        const plainEdited = await tgApiCall(token, 'editMessageText', {
-          chat_id: chatId,
-          message_id: messageId,
-          text: text.replace(/<[^>]+>/g, ''),
-          reply_markup,
-        });
-        if (plainEdited.ok || plainEdited.description?.includes('message is not modified')) {
+        if (edited.error_code === 429) {
+          const waitMs = Math.min(5000, Math.max(1000, (edited.parameters?.retry_after ?? 1) * 1000));
+          await new Promise((r) => setTimeout(r, waitMs));
+          edited = await tgApiCall(token, 'editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text,
+            parse_mode: 'HTML',
+            reply_markup,
+          });
+        }
+        if (edited.ok || edited.description?.includes('message is not modified')) {
           tgPollerDiag.lastSendOkAt = formatTimestamp();
           tgPollerDiag.lastSendError = null;
           return;
         }
+        tgPollerDiag.lastSendError = `${edited.error_code ?? ''}: ${edited.description ?? 'edit failed'}`;
+        console.error('Telegram editMessageText error:', edited.error_code, edited.description);
+        if (edited.description?.includes("can't parse entities")) {
+          const plainEdited = await tgApiCall(token, 'editMessageText', {
+            chat_id: chatId,
+            message_id: messageId,
+            text: text.replace(/<[^>]+>/g, ''),
+            reply_markup,
+          });
+          if (plainEdited.ok || plainEdited.description?.includes('message is not modified')) {
+            tgPollerDiag.lastSendOkAt = formatTimestamp();
+            tgPollerDiag.lastSendError = null;
+            return;
+          }
+        }
       }
-    }
 
-    let sent = await tgApiCall(token, 'sendMessage', {
-      chat_id: chatId,
-      text,
-      parse_mode: 'HTML',
-      reply_markup,
-    });
-    if (sent.error_code === 429) {
-      const waitMs = Math.min(5000, Math.max(1000, (sent.parameters?.retry_after ?? 1) * 1000));
-      await new Promise((r) => setTimeout(r, waitMs));
-      sent = await tgApiCall(token, 'sendMessage', {
+      let sent = await tgApiCall(token, 'sendMessage', {
         chat_id: chatId,
         text,
         parse_mode: 'HTML',
         reply_markup,
       });
-    }
-    if (sent.ok) {
-      tgPollerDiag.lastSendOkAt = formatTimestamp();
-      tgPollerDiag.lastSendError = null;
-      return;
-    }
-    tgPollerDiag.lastSendError = `${sent.error_code ?? ''}: ${sent.description ?? 'send failed'}`;
-    console.error('Telegram sendMessage error:', sent.error_code, sent.description);
-    if (sent.description?.includes("can't parse entities")) {
-      const plainSent = await tgApiCall(token, 'sendMessage', {
-        chat_id: chatId,
-        text: text.replace(/<[^>]+>/g, ''),
-        reply_markup,
-      });
-      if (plainSent.ok) {
+      if (sent.error_code === 429) {
+        const waitMs = Math.min(5000, Math.max(1000, (sent.parameters?.retry_after ?? 1) * 1000));
+        await new Promise((r) => setTimeout(r, waitMs));
+        sent = await tgApiCall(token, 'sendMessage', {
+          chat_id: chatId,
+          text,
+          parse_mode: 'HTML',
+          reply_markup,
+        });
+      }
+      if (sent.ok) {
         tgPollerDiag.lastSendOkAt = formatTimestamp();
         tgPollerDiag.lastSendError = null;
+        return;
       }
+      tgPollerDiag.lastSendError = `${sent.error_code ?? ''}: ${sent.description ?? 'send failed'}`;
+      console.error('Telegram sendMessage error:', sent.error_code, sent.description);
+      if (sent.description?.includes("can't parse entities")) {
+        const plainSent = await tgApiCall(token, 'sendMessage', {
+          chat_id: chatId,
+          text: text.replace(/<[^>]+>/g, ''),
+          reply_markup,
+        });
+        if (plainSent.ok) {
+          tgPollerDiag.lastSendOkAt = formatTimestamp();
+          tgPollerDiag.lastSendError = null;
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Telegram network error';
+      tgPollerDiag.lastSendError = msg;
+      console.error('Telegram sendOrEdit exception:', msg);
     }
   };
 
@@ -3404,8 +3466,10 @@ async function startServer() {
     res.json(state);
   });
 
-  const isProd = process.env.NODE_ENV === 'production';
+  const hasDevDeps = fs.existsSync(path.resolve(__dirname, 'node_modules/typescript'));
+  const isProd = process.env.NODE_ENV === 'production' || !hasDevDeps;
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -3418,13 +3482,28 @@ async function startServer() {
       app.get('*', (_req, res) => {
         res.sendFile(path.join(distDir, 'index.html'));
       });
+    } else {
+      app.get('/', (_req, res) => {
+        res.json({ ok: true, service: 'Sober Trade Telegram Bot' });
+      });
     }
   }
 
   const PORT = isProd ? Number(process.env.PORT) || 3000 : 3000;
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`AutoTradingBot server listening on http://0.0.0.0:${PORT}`);
+    console.log(`AutoTradingBot server listening on http://0.0.0.0:${PORT} (${isProd ? 'production' : 'dev'})`);
   });
 }
 
-startServer();
+process.on('unhandledRejection', (err) => {
+  console.error('Unhandled promise rejection:', err);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception:', err);
+});
+
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});
