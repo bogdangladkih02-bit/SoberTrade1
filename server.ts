@@ -1,8 +1,16 @@
 import 'dotenv/config';
+import dns from 'node:dns';
+import https from 'node:https';
+import net from 'node:net';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+
+dns.setDefaultResultOrder('ipv4first');
+if (typeof net.setDefaultAutoSelectFamily === 'function') {
+  net.setDefaultAutoSelectFamily(false);
+}
 import {
   calcIndicators,
   calcPositionSize,
@@ -699,35 +707,32 @@ class BotRuntime {
     if (!token || !chatId) return false;
 
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
-      const resp = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const res = await tgApiCall(
+        token,
+        'sendMessage',
+        {
           chat_id: chatId,
           text,
           parse_mode: 'HTML',
           ...(reply_markup ? { reply_markup } : {}),
-        }),
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
-      if (resp.ok) return true;
-      const errBody = (await resp.json().catch(() => null)) as { description?: string } | null;
-      console.error('Telegram dispatch error:', resp.status, errBody?.description);
-      if (errBody?.description?.includes("can't parse entities")) {
+        },
+        6000
+      );
+      if (res.ok) return true;
+      console.error('Telegram dispatch error:', res.error_code, res.description);
+      if (res.description?.includes("can't parse entities")) {
         const plain = text.replace(/<[^>]+>/g, '');
-        const fallbackResp = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+        const fallbackRes = await tgApiCall(
+          token,
+          'sendMessage',
+          {
             chat_id: chatId,
             text: plain,
             ...(reply_markup ? { reply_markup } : {}),
-          }),
-        });
-        return fallbackResp.ok;
+          },
+          6000
+        );
+        return fallbackRes.ok;
       }
       return false;
     } catch (err) {
@@ -1518,6 +1523,11 @@ async function evaluateIdealMarketSetups(
   };
 }
 
+const tgHttpsAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 8,
+});
+
 async function tgApiCall<T = unknown>(
   token: string,
   method: string,
@@ -1531,42 +1541,102 @@ async function tgApiCall<T = unknown>(
   description?: string;
   parameters?: { retry_after?: number };
 }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const onAbort = () => controller.abort();
-  if (externalSignal) {
-    if (externalSignal.aborted) controller.abort();
-    else externalSignal.addEventListener('abort', onAbort, { once: true });
-  }
-  try {
-    const resp = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload ?? {}),
-      signal: controller.signal,
-    });
-    const rawText = await resp.text();
-    try {
-      return JSON.parse(rawText) as {
-        ok: boolean;
-        error_code?: number;
-        result?: T;
-        description?: string;
-        parameters?: { retry_after?: number };
-      };
-    } catch {
-      return {
-        ok: false,
-        error_code: resp.status || 502,
-        description: rawText.slice(0, 180) || `HTTP ${resp.status}`,
-      };
+  const bodyStr = JSON.stringify(payload ?? {});
+  const bodyLen = Buffer.byteLength(bodyStr, 'utf8');
+
+  return new Promise((resolve, reject) => {
+    if (externalSignal?.aborted) {
+      const abortErr = new Error('Aborted');
+      abortErr.name = 'AbortError';
+      reject(abortErr);
+      return;
     }
-  } finally {
-    clearTimeout(timer);
+
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const req = https.request(
+      {
+        hostname: 'api.telegram.org',
+        port: 443,
+        path: `/bot${token}/${method}`,
+        method: 'POST',
+        family: 4,
+        agent: tgHttpsAgent,
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': bodyLen,
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          const rawText = Buffer.concat(chunks).toString('utf8');
+          try {
+            resolve(
+              JSON.parse(rawText) as {
+                ok: boolean;
+                error_code?: number;
+                result?: T;
+                description?: string;
+                parameters?: { retry_after?: number };
+              }
+            );
+          } catch {
+            resolve({
+              ok: false,
+              error_code: res.statusCode || 502,
+              description: rawText.slice(0, 180) || `HTTP ${res.statusCode}`,
+            });
+          }
+        });
+        res.on('error', (err) => fail(err));
+      }
+    );
+
+    const onAbort = () => {
+      const abortErr = new Error('Telegram API request aborted');
+      abortErr.name = 'AbortError';
+      req.destroy(abortErr);
+      fail(abortErr);
+    };
+
     if (externalSignal) {
-      externalSignal.removeEventListener('abort', onAbort);
+      externalSignal.addEventListener('abort', onAbort, { once: true });
     }
-  }
+
+    timer = setTimeout(() => {
+      const timeoutErr = new Error(`Telegram API timeout (${method})`);
+      timeoutErr.name = 'AbortError';
+      req.destroy(timeoutErr);
+      fail(timeoutErr);
+    }, timeoutMs);
+
+    req.on('error', (err) => fail(err));
+    req.write(bodyStr);
+    req.end();
+  });
 }
 
 function escapeTgHtml(str: string): string {
