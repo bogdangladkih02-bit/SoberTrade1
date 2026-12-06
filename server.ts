@@ -24,6 +24,17 @@ import {
   calcScore,
   DEFAULT_INDICATOR_CONFIG,
 } from './src/engine/indicators.ts';
+import {
+  disconnectPocketSession,
+  fetchPocketOtcCandles,
+  getPocketOtcByCategory,
+  getPocketOtcInstrument,
+  maskPocketSsid,
+  type OtcCategory,
+  parsePocketSsid,
+  POCKET_OTC_INSTRUMENTS,
+  verifyPocketSsidConnection,
+} from './src/engine/pocketOptionClient.ts';
 import { buildFormattedSignal } from './src/engine/signalFormatter.ts';
 import {
   type BalanceCalcInput,
@@ -124,6 +135,8 @@ function formatMarketOriginLabel(source: MarketDataOrigin): string {
       return 'Binance Testnet';
     case 'yahoo':
       return 'Yahoo Finance';
+    case 'pocket-option':
+      return 'Pocket Option (OTC)';
     default:
       return 'Binance Spot';
   }
@@ -1462,7 +1475,9 @@ interface TgUserCalcState {
   network: FeedSource;
   bestScope: BestPickScope;
   sendChartScreenshots: boolean;
-  awaitingInput: 'calc_balance' | null;
+  awaitingInput: 'calc_balance' | 'pocket_ssid' | null;
+  pocketOptionSsid: string | null;
+  otcTimeframe: Timeframe;
   trackedTrades: TgTrackedTrade[];
   backtest: TgBacktestPrefs;
   watch: {
@@ -1491,6 +1506,8 @@ function isValidBestScope(val: unknown): val is BestPickScope {
 }
 
 function createDefaultTgState(): TgUserCalcState {
+  const envSsid = process.env.POCKET_OPTION_SSID?.trim() || '';
+  const validEnvSsid = envSsid && parsePocketSsid(envSsid) ? envSsid : null;
   return {
     input: {
       balance: 100,
@@ -1504,6 +1521,8 @@ function createDefaultTgState(): TgUserCalcState {
     bestScope: 'all',
     sendChartScreenshots: true,
     awaitingInput: null,
+    pocketOptionSsid: validEnvSsid,
+    otcTimeframe: '1m',
     trackedTrades: [],
     backtest: {
       symbol: 'BTC/USDT',
@@ -1570,7 +1589,8 @@ function loadTgChatStates() {
           ? saved.watch.timeframe
           : def.watch.timeframe;
       const wSym =
-        saved.watch?.symbol && ALLOWED_SYMBOLS.has(saved.watch.symbol)
+        saved.watch?.symbol &&
+        (ALLOWED_SYMBOLS.has(saved.watch.symbol) || Boolean(getPocketOtcInstrument(saved.watch.symbol)))
           ? saved.watch.symbol
           : def.watch.symbol;
 
@@ -1613,6 +1633,15 @@ function loadTgChatStates() {
         mergedInput.balance = MIN_BALANCE_USD;
       }
 
+      const savedSsid =
+        typeof saved.pocketOptionSsid === 'string' && parsePocketSsid(saved.pocketOptionSsid)
+          ? saved.pocketOptionSsid.trim()
+          : def.pocketOptionSsid;
+      const otcTf =
+        saved.otcTimeframe && ALLOWED_TIMEFRAMES.has(saved.otcTimeframe)
+          ? saved.otcTimeframe
+          : def.otcTimeframe;
+
       tgChatStates.set(chatId, {
         input: mergedInput,
         network:
@@ -1625,6 +1654,8 @@ function loadTgChatStates() {
             ? saved.sendChartScreenshots
             : def.sendChartScreenshots,
         awaitingInput: null,
+        pocketOptionSsid: savedSsid,
+        otcTimeframe: otcTf,
         trackedTrades,
         backtest: {
           symbol: btSym,
@@ -2001,6 +2032,224 @@ async function evaluateIdealMarketSetups(
   };
 }
 
+const OTC_BEST_SCAN_SYMBOLS = [
+  'EURUSD_otc',
+  'GBPUSD_otc',
+  'USDJPY_otc',
+  'AUDUSD_otc',
+  'USDCAD_otc',
+  'EURGBP_otc',
+  'EURJPY_otc',
+  'GBPJPY_otc',
+  'XAUUSD_otc',
+  'AUDCAD_otc',
+];
+
+function resolveChatPocketSsid(chatId: string): string | null {
+  const st = getTgChatState(chatId);
+  if (st.pocketOptionSsid && parsePocketSsid(st.pocketOptionSsid)) {
+    return st.pocketOptionSsid;
+  }
+  const envSsid = process.env.POCKET_OPTION_SSID?.trim() || '';
+  return envSsid && parsePocketSsid(envSsid) ? envSsid : null;
+}
+
+function getBinaryExpiryHint(tf: Timeframe): string {
+  switch (tf) {
+    case '1m':
+      return '1–3 минуты (1–3 свечи)';
+    case '5m':
+      return '5–15 минут (1–3 свечи)';
+    case '15m':
+      return '15–30 минут (1–2 свечи)';
+    case '30m':
+      return '30–60 минут (1–2 свечи)';
+    case '1h':
+      return '1–2 часа (1–2 свечи)';
+    case '4h':
+      return '4 часа (1 свеча)';
+    case '1d':
+      return '1 день (1 свеча)';
+  }
+}
+
+async function analyzeOtcPairForOutput(
+  chatId: string,
+  asset: string,
+  timeframe: Timeframe,
+  stopLossPct = 0.02,
+  takeProfitPct = 0.04
+) {
+  const ssid = resolveChatPocketSsid(chatId);
+  if (!ssid) {
+    throw new Error('Pocket Option SSID не подключён. Нажмите «🔑 Подключить SSID».');
+  }
+  const po = await fetchPocketOtcCandles(ssid, asset, timeframe);
+  const tfMs = TIMEFRAME_MS[timeframe];
+  const nowMs = Date.now();
+  const analysisInput: Candle[] = po.candles.map((c) => {
+    const closeTime = c.ts + tfMs - 1;
+    return {
+      ...c,
+      closeTime,
+      isClosed: closeTime <= nowMs,
+    };
+  });
+  const closedCandles = analysisInput.filter((c) => c.isClosed);
+  const enriched = calcIndicators(analysisInput, bot.config.indicators);
+  const score = calcScore(enriched, bot.config.indicators);
+  const last = enriched[enriched.length - 1];
+  const indicators = {
+    ema9: last?.emaFast ?? null,
+    ema21: last?.emaSlow ?? null,
+    rsi14: last?.rsi ?? null,
+    macd: last?.macd ?? null,
+    macdSig: last?.macdSig ?? null,
+  };
+
+  const activeCandle = analysisInput[analysisInput.length - 1];
+  const lastClosed = closedCandles[closedCandles.length - 1] ?? activeCandle;
+  const isLiveForming = Boolean(activeCandle && !activeCandle.isClosed);
+  const currentAnchor = isLiveForming ? activeCandle : lastClosed;
+  const analyzedStartTs = currentAnchor?.ts ?? nowMs;
+  const analyzedEndTs = analyzedStartTs + tfMs;
+  const targetStartTs =
+    timeframe === '1m' && isLiveForming
+      ? Math.max(analyzedEndTs, Math.floor(nowMs / 60_000) * 60_000 + 60_000)
+      : analyzedEndTs;
+
+  const candleTiming: CandleTiming = {
+    analyzedStartTs,
+    analyzedEndTs,
+    analyzedClose: isLiveForming
+      ? po.livePrice || activeCandle.close
+      : lastClosed?.close ?? po.livePrice,
+    analyzedIsClosed: !isLiveForming,
+    targetStartTs,
+    targetEndTs: targetStartTs + tfMs,
+    isRollingMinute: false,
+  };
+
+  const fetchedAt = formatTimestamp();
+  const formatted = buildFormattedSignal({
+    symbol: asset,
+    timeframe,
+    price: po.livePrice,
+    change24hPct: po.change24hPct,
+    score,
+    indicators,
+    minScore: bot.config.minScore,
+    stopLossPct,
+    takeProfitPct,
+    candleTiming,
+    fetchedAt,
+  });
+
+  return {
+    po,
+    market: {
+      candles: analysisInput,
+      livePrice: po.livePrice,
+      change24hPct: po.change24hPct,
+      source: 'pocket-option' as MarketDataOrigin,
+      fetchedAt,
+    },
+    closedCandles,
+    enriched,
+    score,
+    indicators,
+    candleTiming,
+    formatted,
+  };
+}
+
+async function evaluateBestOtcSetups(chatId: string, timeframe: Timeframe) {
+  const ssid = resolveChatPocketSsid(chatId);
+  if (!ssid) {
+    throw new Error('Pocket Option SSID не подключён. Нажмите «🔑 Подключить SSID».');
+  }
+  const st = getTgChatState(chatId);
+  const slPct = st.input.stopLossPct / 100;
+  const tpPct = st.input.takeProfitPct / 100;
+
+  // Serialize requests cleanly through the single pooled Pocket Option WS
+  const results = await mapWithConcurrency(OTC_BEST_SCAN_SYMBOLS, 1, async (asset) => {
+    const analysis = await analyzeOtcPairForOutput(chatId, asset, timeframe, slPct, tpPct);
+    const { score, indicators, formatted } = analysis;
+    const direction = score.buy >= score.sell ? ('BUY' as const) : ('SELL' as const);
+    const activeScore = direction === 'BUY' ? score.buy : score.sell;
+    const opposingScore = direction === 'BUY' ? score.sell : score.buy;
+    let qualityScore = activeScore * 10 - opposingScore * 14;
+    const rsi = indicators.rsi14;
+    if (rsi !== null) {
+      if (direction === 'BUY') {
+        if (rsi >= 35 && rsi <= 64) qualityScore += 8;
+        else if (rsi > 72) qualityScore -= 16;
+      } else {
+        if (rsi >= 36 && rsi <= 65) qualityScore += 8;
+        else if (rsi < 28) qualityScore -= 16;
+      }
+    }
+    if (
+      indicators.ema9 !== null &&
+      indicators.ema21 !== null &&
+      ((direction === 'BUY' && indicators.ema9 > indicators.ema21) ||
+        (direction === 'SELL' && indicators.ema9 < indicators.ema21))
+    ) {
+      qualityScore += 6;
+    }
+    if (formatted.verdict !== 'NEUTRAL') qualityScore += 10;
+
+    return {
+      asset,
+      direction,
+      activeScore,
+      opposingScore,
+      qualityScore,
+      analysis,
+    };
+  });
+
+  const valid: Array<{
+    asset: string;
+    direction: 'BUY' | 'SELL';
+    activeScore: number;
+    opposingScore: number;
+    qualityScore: number;
+    analysis: Awaited<ReturnType<typeof analyzeOtcPairForOutput>>;
+  }> = [];
+  let firstErr = '';
+
+  for (const r of results) {
+    if (r.status === 'fulfilled') {
+      valid.push(r.value);
+    } else if (!firstErr) {
+      firstErr = r.reason instanceof Error ? r.reason.message : String(r.reason);
+    }
+  }
+
+  if (valid.length === 0) {
+    throw new Error(firstErr || 'Не удалось получить OTC-котировки с Pocket Option');
+  }
+
+  valid.sort((a, b) => {
+    if (b.qualityScore !== a.qualityScore) return b.qualityScore - a.qualityScore;
+    if (b.activeScore !== a.activeScore) return b.activeScore - a.activeScore;
+    return a.opposingScore - b.opposingScore;
+  });
+
+  const strong = valid.filter(
+    (v) => v.analysis.formatted.verdict !== 'NEUTRAL' && v.activeScore >= 4
+  );
+  const pool = strong.length > 0 ? strong : valid;
+
+  return {
+    winner: pool[0],
+    topPicks: pool.slice(0, 3),
+    scannedCount: valid.length,
+  };
+}
+
 const tgHttpsAgent = new https.Agent({
   keepAlive: true,
   maxSockets: 8,
@@ -2292,6 +2541,9 @@ function buildMainMenuKeyboard() {
     inline_keyboard: [
       [
         { text: '🎯 Автовыбор лучшей сделки', callback_data: 'menu:best' },
+      ],
+      [
+        { text: '⚡ OTC Трейдинг (Pocket Option)', callback_data: 'menu:otc' },
       ],
       [
         { text: '📡 Рассылка идеальных', callback_data: 'menu:ideal' },
@@ -2798,6 +3050,183 @@ function buildBacktestKeyboard(st: TgUserCalcState) {
       ],
     ],
   };
+}
+
+function buildOtcMenuView(
+  chatId: string,
+  accountOverride?: { region?: string; balance?: number | null; isDemo?: boolean; payoutsCount?: number }
+) {
+  const st = getTgChatState(chatId);
+  const ssid = resolveChatPocketSsid(chatId);
+  const nFx = getPocketOtcByCategory('otc_fx').length;
+  const nOther = getPocketOtcByCategory('otc_other').length;
+  const otcTf = st.otcTimeframe ?? '1m';
+
+  if (!ssid) {
+    const text =
+      `<b>⚡ OTC Трейдинг · Pocket Option</b>\n\n` +
+      `📌 <b>Статус:</b> ⚪ Не подключено\n\n` +
+      `Чтобы бот открывал реальные OTC-графики (<code>EUR/USD OTC</code>, <code>GBP/USD OTC</code> и др.) напрямую с серверов Pocket Option, подключите ваш <b>SSID</b> (токен сессии):\n\n` +
+      `1. Откройте Pocket Option в браузере (Chrome/Edge) и войдите в аккаунт (Демо или Реал).\n` +
+      `2. Нажмите <b>F12</b> → вкладка <b>Network</b> → фильтр <b>WS</b>.\n` +
+      `3. Обновите страницу (F5), откройте WebSocket-соединение → вкладка <b>Messages</b>.\n` +
+      `4. Найдите строку вида <code>42["auth",{"session":...}]</code> и скопируйте её целиком.\n` +
+      `5. Нажмите <b>«🔑 Подключить SSID»</b> ниже и отправьте строку боту (бот сразу удалит сообщение с токеном из чата).`;
+
+    return {
+      text,
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: '🔑 Подключить SSID (Pocket Option)', callback_data: 'otc:connect' }],
+          [{ text: '⬅️ Главное меню', callback_data: 'menu:home' }],
+        ],
+      },
+    };
+  }
+
+  const masked = maskPocketSsid(ssid);
+  const balLine =
+    typeof accountOverride?.balance === 'number'
+      ? `\n💰 <b>Баланс аккаунта:</b> $${accountOverride.balance.toFixed(2)}`
+      : '';
+  const regionLine = accountOverride?.region
+    ? `\n🌐 <b>Сервер:</b> ${escapeTgHtml(accountOverride.region)}`
+    : '';
+  const tfButtons: Timeframe[] = ['1m', '5m', '15m', '30m', '1h'];
+
+  const text =
+    `<b>⚡ OTC Трейдинг · Pocket Option</b>\n\n` +
+    `📌 <b>Статус:</b> 🟢 Подключено (<code>${escapeTgHtml(masked)}</code>)${balLine}${regionLine}\n` +
+    `⏱️ <b>Таймфрейм OTC:</b> ${escapeTgHtml(otcTf)} (экспирация ${escapeTgHtml(
+      getBinaryExpiryHint(otcTf)
+    )})\n\n` +
+    `Выберите категорию OTC-активов или запустите автопоиск лучшего OTC-входа:`;
+
+  return {
+    text,
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: `🎯 Лучший OTC-сигнал (${otcTf})`, callback_data: 'otc:best' }],
+        [
+          { text: `💱 Валюты OTC (${nFx})`, callback_data: 'otc:cat:otc_fx' },
+          { text: `🛢️ Сырьё и Акции OTC (${nOther})`, callback_data: 'otc:cat:otc_other' },
+        ],
+        [
+          { text: `EUR/USD OTC`, callback_data: `otc:ana:0:${otcTf}` },
+          { text: `GBP/USD OTC`, callback_data: `otc:ana:1:${otcTf}` },
+          { text: `XAU/USD OTC`, callback_data: `otc:ana:23:${otcTf}` },
+        ],
+        tfButtons.map((t) => ({
+          text: t === otcTf ? `[${t}]` : t,
+          callback_data: `otc:tf:${t}`,
+        })),
+        [
+          { text: '🔄 Проверить связь', callback_data: 'otc:verify' },
+          { text: '🔑 Сменить SSID', callback_data: 'otc:connect' },
+        ],
+        [
+          { text: '🗑 Удалить SSID', callback_data: 'otc:disconnect' },
+          { text: '⬅️ Меню', callback_data: 'menu:home' },
+        ],
+      ],
+    },
+  };
+}
+
+function buildOtcCategoryKeyboard(cat: OtcCategory) {
+  const items = getPocketOtcByCategory(cat);
+  const cols = 2;
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  for (let i = 0; i < items.length; i += cols) {
+    rows.push(
+      items.slice(i, i + cols).map((item) => {
+        const idx = POCKET_OTC_INSTRUMENTS.findIndex((p) => p.symbol === item.symbol);
+        return {
+          text: item.label,
+          callback_data: `otc:p:${idx}`,
+        };
+      })
+    );
+  }
+  rows.push([
+    { text: '🎯 Лучший OTC-сигнал', callback_data: 'otc:best' },
+    { text: '⚡ OTC Меню', callback_data: 'menu:otc' },
+  ]);
+  return { inline_keyboard: rows };
+}
+
+function buildOtcTimeframesKeyboard(idx: number) {
+  const tfs: Timeframe[] = ['1m', '5m', '15m', '30m', '1h'];
+  const inst = POCKET_OTC_INSTRUMENTS[idx];
+  const cat = inst?.category ?? 'otc_fx';
+  return {
+    inline_keyboard: [
+      tfs.map((tf) => ({
+        text: tf,
+        callback_data: `otc:ana:${idx}:${tf}`,
+      })),
+      [
+        { text: '📂 Назад к OTC-парам', callback_data: `otc:cat:${cat}` },
+        { text: '⚡ OTC Меню', callback_data: 'menu:otc' },
+      ],
+    ],
+  };
+}
+
+function buildOtcAnalysisKeyboard(
+  idx: number,
+  asset: string,
+  activeTf: Timeframe,
+  isWatchActive = false
+) {
+  const tfs: Timeframe[] = ['1m', '5m', '15m', '30m', '1h'];
+  const cat = POCKET_OTC_INSTRUMENTS[idx]?.category ?? 'otc_fx';
+  return {
+    inline_keyboard: [
+      [
+        ...tfs.map((tf) => ({
+          text: tf === activeTf ? `[${tf}]` : tf,
+          callback_data: `otc:ana:${idx}:${tf}`,
+        })),
+        { text: '🔄', callback_data: `otc:ana:${idx}:${activeTf}` },
+      ],
+      [
+        { text: '📸 График EMA/RSI', callback_data: `otc:pic:${idx}:${activeTf}` },
+        isWatchActive
+          ? { text: '🔕 Стоп автосигнал', callback_data: 'watch:off' }
+          : { text: `🔔 Заранее (${activeTf})`, callback_data: `otc:w:${idx}:${activeTf}` },
+      ],
+      [
+        { text: '🎯 Лучший OTC', callback_data: 'otc:best' },
+        { text: '📂 OTC Пары', callback_data: `otc:cat:${cat}` },
+        { text: '⚡ OTC Меню', callback_data: 'menu:otc' },
+      ],
+    ],
+  };
+}
+
+function parseQuickOtcCommand(rawText: string): { idx: number; symbol: string; tf: Timeframe } | null {
+  const cleaned = rawText.trim().toUpperCase().replace(/^\//, '');
+  if (!cleaned.includes('OTC')) return null;
+  const tokens = cleaned.replace(/_/g, ' ').split(/\s+/).filter(Boolean);
+  const tfToken = tokens.find((t) => ALLOWED_TIMEFRAMES.has(t.toLowerCase() as Timeframe));
+  const tf: Timeframe = tfToken ? (tfToken.toLowerCase() as Timeframe) : '1m';
+  const baseToken = tokens.filter((t) => t !== 'OTC' && t !== tfToken).join('');
+  if (!baseToken) return null;
+
+  for (let idx = 0; idx < POCKET_OTC_INSTRUMENTS.length; idx++) {
+    const inst = POCKET_OTC_INSTRUMENTS[idx];
+    const upperSym = inst.symbol.toUpperCase();
+    const symNoOtc = upperSym.replace('_OTC', '').replace('#', '');
+    if (
+      baseToken === symNoOtc ||
+      `${baseToken}_OTC` === upperSym ||
+      inst.aliases.some((a) => a.toUpperCase().replace(/[/_]/g, '') === baseToken.replace('/', ''))
+    ) {
+      return { idx, symbol: inst.symbol, tf };
+    }
+  }
+  return null;
 }
 
 function parseQuickPairCommand(rawText: string): { symbol: string; tf: Timeframe } | null {
@@ -3620,9 +4049,176 @@ function startTelegramBotPoller() {
     }
   };
 
+  const handleOtcAnalysisRequest = async (
+    chatId: string,
+    messageId: number | undefined,
+    idx: number,
+    tf: Timeframe
+  ) => {
+    const inst = POCKET_OTC_INSTRUMENTS[idx];
+    if (!inst) return;
+    const st = getTgChatState(chatId);
+    try {
+      const { po, formatted, closedCandles } = await analyzeOtcPairForOutput(
+        chatId,
+        inst.symbol,
+        tf,
+        st.input.stopLossPct / 100,
+        st.input.takeProfitPct / 100
+      );
+      const isWatchingThis =
+        st.watch.enabled && st.watch.symbol === inst.symbol && st.watch.timeframe === tf;
+      const payoutNote = po.payoutPct !== null ? ` · Выплата: <b>${po.payoutPct}%</b>` : '';
+      const dirHint =
+        formatted.verdict === 'UP'
+          ? `⬆️ <b>Рекомендация (Pocket Option):</b> ВВЕРХ (CALL) · Экспирация ${escapeTgHtml(
+              getBinaryExpiryHint(tf)
+            )}`
+          : formatted.verdict === 'DOWN'
+          ? `⬇️ <b>Рекомендация (Pocket Option):</b> ВНИЗ (PUT) · Экспирация ${escapeTgHtml(
+              getBinaryExpiryHint(tf)
+            )}`
+          : `⚖️ <b>Рекомендация (Pocket Option):</b> Подождать перевес или переключить OTC-пару`;
+      const body =
+        `⚡ <b>POCKET OPTION OTC</b>${payoutNote}\n` +
+        `${dirHint}\n\n` +
+        `${formatted.telegramText}\n\n` +
+        `<i>Источник: Pocket Option (${escapeTgHtml(po.region)}, ${closedCandles.length} закр. свечей)</i>`;
+
+      await sendOrEdit(
+        chatId,
+        messageId,
+        body,
+        buildOtcAnalysisKeyboard(idx, inst.symbol, tf, isWatchingThis)
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Не удалось загрузить OTC-котировки';
+      const menu = buildOtcMenuView(chatId);
+      await sendOrEdit(chatId, undefined, `⚠️ ${escapeTgHtml(msg)}`, menu.reply_markup);
+    }
+  };
+
+  const handleOtcBestRequest = async (chatId: string, messageId: number | undefined) => {
+    const st = getTgChatState(chatId);
+    const tf = st.otcTimeframe ?? '1m';
+    try {
+      const { winner, topPicks, scannedCount } = await evaluateBestOtcSetups(chatId, tf);
+      const idx = POCKET_OTC_INSTRUMENTS.findIndex((p) => p.symbol === winner.asset);
+      const safeIdx = idx >= 0 ? idx : 0;
+      const { po, formatted, closedCandles } = winner.analysis;
+      const payoutNote = po.payoutPct !== null ? ` · Выплата: <b>${po.payoutPct}%</b>` : '';
+      const topLines = topPicks
+        .map(
+          (p, i) =>
+            `${i + 1}. <b>${escapeTgHtml(
+              getPocketOtcInstrument(p.asset)?.label ?? p.asset
+            )}</b> — ${p.direction === 'BUY' ? '🟢 Вверх' : '🔴 Вниз'} (${p.activeScore}/9, против ${
+              p.opposingScore
+            })`
+        )
+        .join('\n');
+      const binaryLine =
+        winner.direction === 'BUY'
+          ? `⬆️ <b>Вход в Pocket Option:</b> ВВЕРХ (CALL) · ${escapeTgHtml(getBinaryExpiryHint(tf))}`
+          : `⬇️ <b>Вход в Pocket Option:</b> ВНИЗ (PUT) · ${escapeTgHtml(getBinaryExpiryHint(tf))}`;
+
+      const body =
+        `🏆 <b>ЛУЧШАЯ OTC-СДЕЛКА (${escapeTgHtml(tf)})</b>${payoutNote}\n` +
+        `<i>Проверено OTC-пар: ${scannedCount} · Сервер: ${escapeTgHtml(po.region)}</i>\n` +
+        `${binaryLine}\n\n` +
+        `${formatted.telegramText}\n\n` +
+        `📋 <b>Топ-3 OTC (${escapeTgHtml(tf)}):</b>\n${topLines}\n\n` +
+        `<i>Свечей проанализировано: ${closedCandles.length}</i>`;
+
+      const altBtns = topPicks
+        .slice(1)
+        .map((p) => {
+          const pIdx = POCKET_OTC_INSTRUMENTS.findIndex((m) => m.symbol === p.asset);
+          return {
+            text: `${p.direction === 'BUY' ? '🟢' : '🔴'} ${
+              getPocketOtcInstrument(p.asset)?.label.replace(' OTC', '') ?? p.asset
+            } (${p.activeScore}/9)`,
+            callback_data: `otc:ana:${pIdx >= 0 ? pIdx : 0}:${tf}`,
+          };
+        });
+
+      const baseKb = buildOtcAnalysisKeyboard(
+        safeIdx,
+        winner.asset,
+        tf,
+        st.watch.enabled && st.watch.symbol === winner.asset && st.watch.timeframe === tf
+      );
+      if (altBtns.length > 0) {
+        baseKb.inline_keyboard.unshift(altBtns);
+      }
+
+      await sendOrEdit(chatId, messageId, body, baseKb);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Не удалось подобрать OTC-сделку';
+      const menu = buildOtcMenuView(chatId);
+      await sendOrEdit(chatId, undefined, `⚠️ ${escapeTgHtml(msg)}`, menu.reply_markup);
+    }
+  };
+
+  const handleOtcChartSnapshot = async (chatId: string, idx: number, tf: Timeframe) => {
+    const inst = POCKET_OTC_INSTRUMENTS[idx];
+    if (!inst) return;
+    const st = getTgChatState(chatId);
+    try {
+      const { enriched, formatted, po } = await analyzeOtcPairForOutput(
+        chatId,
+        inst.symbol,
+        tf,
+        st.input.stopLossPct / 100,
+        st.input.takeProfitPct / 100
+      );
+      const dir: 'BUY' | 'SELL' = formatted.verdict === 'DOWN' ? 'SELL' : 'BUY';
+      const png = renderTradeChartPng({
+        symbol: inst.symbol,
+        timeframe: tf,
+        candles: enriched,
+        mode: 'SIGNAL',
+        direction: dir,
+        entryPrice: po.livePrice,
+        slPrice: formatted.slPrice,
+        tpPrice: formatted.tpPrice,
+        scoreLabel: `OTC ${formatted.activeScore}/9`,
+      });
+      const caption =
+        `📸 <b>${escapeTgHtml(inst.label)} (${escapeTgHtml(tf)})</b> · Цена: <code>${po.livePrice.toFixed(
+          inst.priceDecimals
+        )}</code>\n` +
+        `${
+          formatted.verdict === 'UP'
+            ? '🟢 Сигнал: ВВЕРХ (CALL)'
+            : formatted.verdict === 'DOWN'
+            ? '🔴 Сигнал: ВНИЗ (PUT)'
+            : '⚪ Боковик'
+        } · Экспирация: ${escapeTgHtml(getBinaryExpiryHint(tf))}\n` +
+        `📐 EMA9 / EMA21 / RSI(14): ${
+          formatted.indicators.rsi14 !== null ? formatted.indicators.rsi14.toFixed(1) : '—'
+        }`;
+      await tgSendPhoto(
+        token,
+        chatId,
+        png,
+        caption,
+        buildOtcAnalysisKeyboard(
+          idx,
+          inst.symbol,
+          tf,
+          st.watch.enabled && st.watch.symbol === inst.symbol && st.watch.timeframe === tf
+        )
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Не удалось построить OTC-график';
+      await sendOrEdit(chatId, undefined, `⚠️ ${escapeTgHtml(msg)}`);
+    }
+  };
+
   const processUpdate = async (upd: {
     update_id: number;
-    message?: { chat: { id: number }; text?: string };
+    message?: { chat: { id: number }; message_id?: number; text?: string };
     callback_query?: {
       id: string;
       from?: { id: number };
@@ -3640,9 +4236,9 @@ function startTelegramBotPoller() {
         await tgApiCall(token, 'sendMessage', {
           chat_id: chatId,
           text:
-            `<b>Sober Trade · Аналитика Binance, Bybit и Yahoo Finance</b>\n\n` +
-            `Выберите категорию активов, включите <b>📡 Рассылку</b>, проверьте стратегию на истории за <b>🧪 3–6 мес</b> или рассчитайте депозит от <b>$${MIN_BALANCE_USD}</b>.\n\n` +
-            `<i>Команды: /calc (баланс), /backtest или /bt BTC (тест 3–6 мес), /settings, /ideal, /best, либо BTC 1m, XAU 15m.</i>`,
+            `<b>Sober Trade · Аналитика Binance, Bybit, Yahoo Finance и Pocket Option OTC</b>\n\n` +
+            `Выберите категорию активов, откройте <b>⚡ OTC Трейдинг</b> (через SSID Pocket Option), включите <b>📡 Рассылку</b>, проверьте стратегию на истории за <b>🧪 3–6 мес</b> или рассчитайте депозит от <b>$${MIN_BALANCE_USD}</b>.\n\n` +
+            `<i>Команды: /otc (OTC Pocket Option), /calc (баланс), /backtest или /bt BTC (тест 3–6 мес), /settings, /ideal, /best, либо BTC 1m, EURUSD OTC 1m.</i>`,
           parse_mode: 'HTML',
           reply_markup: buildMainMenuKeyboard(),
         });
@@ -3714,6 +4310,62 @@ function startTelegramBotPoller() {
       }
 
       const stForInput = getTgChatState(chatId);
+      if (stForInput.awaitingInput === 'pocket_ssid') {
+        // Delete user's token message immediately from chat history when permitted
+        if (upd.message.message_id) {
+          tgApiCall(token, 'deleteMessage', {
+            chat_id: chatId,
+            message_id: upd.message.message_id,
+          }).catch(() => {});
+        }
+        if (lower === 'отмена' || lower === 'cancel') {
+          stForInput.awaitingInput = null;
+          const menu = buildOtcMenuView(chatId);
+          await tgApiCall(token, 'sendMessage', {
+            chat_id: chatId,
+            text: menu.text,
+            parse_mode: 'HTML',
+            reply_markup: menu.reply_markup,
+          });
+          return;
+        }
+        const parsedSsid = parsePocketSsid(rawText);
+        if (!parsedSsid) {
+          await tgApiCall(token, 'sendMessage', {
+            chat_id: chatId,
+            text:
+              `⚠️ Неверный формат SSID.\n` +
+              `Скопируйте целиком строку из вкладки WS браузера вида:\n` +
+              `<code>42["auth",{"session":"...","isDemo":1,"uid":...,"platform":2}]</code>\n\n` +
+              `<i>Для отмены напишите «отмена».</i>`,
+            parse_mode: 'HTML',
+          });
+          return;
+        }
+        try {
+          const info = await verifyPocketSsidConnection(rawText);
+          disconnectPocketSession(stForInput.pocketOptionSsid);
+          stForInput.pocketOptionSsid = parsedSsid.authFrame;
+          stForInput.awaitingInput = null;
+          scheduleSaveTgChatStates();
+          const menu = buildOtcMenuView(chatId, info);
+          await tgApiCall(token, 'sendMessage', {
+            chat_id: chatId,
+            text: `✅ <b>Pocket Option подключён!</b>\n\n${menu.text}`,
+            parse_mode: 'HTML',
+            reply_markup: menu.reply_markup,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Не удалось подключиться по этому SSID';
+          await tgApiCall(token, 'sendMessage', {
+            chat_id: chatId,
+            text: `⚠️ ${escapeTgHtml(msg)}\n\n<i>Попробуйте вставить свежий SSID или напишите «отмена».</i>`,
+            parse_mode: 'HTML',
+          });
+        }
+        return;
+      }
+
       if (stForInput.awaitingInput === 'calc_balance') {
         if (lower === 'отмена' || lower === 'cancel') {
           stForInput.awaitingInput = null;
@@ -3746,6 +4398,17 @@ function startTelegramBotPoller() {
           text: `✅ Установлен баланс <b>$${stForInput.input.balance.toFixed(2)}</b>\n\n${calcView.text}`,
           parse_mode: 'HTML',
           reply_markup: calcView.reply_markup,
+        });
+        return;
+      }
+
+      if (lower === '/otc' || lower === 'otc' || lower === 'отс') {
+        const menu = buildOtcMenuView(chatId);
+        await tgApiCall(token, 'sendMessage', {
+          chat_id: chatId,
+          text: menu.text,
+          parse_mode: 'HTML',
+          reply_markup: menu.reply_markup,
         });
         return;
       }
@@ -3829,6 +4492,12 @@ function startTelegramBotPoller() {
         return;
       }
 
+      const quickOtc = parseQuickOtcCommand(rawText);
+      if (quickOtc) {
+        await handleOtcAnalysisRequest(chatId, undefined, quickOtc.idx, quickOtc.tf);
+        return;
+      }
+
       const quick = parseQuickPairCommand(rawText);
       if (quick) {
         await handleAnalysisRequest(chatId, undefined, quick.symbol, quick.tf);
@@ -3852,6 +4521,14 @@ function startTelegramBotPoller() {
       // Immediately acknowledge button press in Telegram so UI never spins
       const toastText = data.startsWith('ana:')
         ? `Загружаю свечи ${data.split(':')[1]} (${data.split(':')[2]})...`
+        : data === 'otc:best'
+        ? 'Сканирую OTC-пары Pocket Option...'
+        : data.startsWith('otc:ana:')
+        ? 'Загружаю OTC-график Pocket Option...'
+        : data.startsWith('otc:pic:')
+        ? 'Рисую OTC-скриншот EMA/RSI...'
+        : data === 'otc:verify'
+        ? 'Проверяю подключение к Pocket Option...'
         : data === 'menu:best' || data === 'idl:now' || data.startsWith('best:cat:')
         ? 'Ищу идеальную сделку...'
         : data.startsWith('chart:')
@@ -3862,7 +4539,7 @@ function startTelegramBotPoller() {
         ? 'Закрываю сделку и делаю скриншот выхода...'
         : data === 'menu:bt' || data.startsWith('bt:')
         ? 'Прогоняю историю за 3–6 мес...'
-        : data.startsWith('watch:on:')
+        : data.startsWith('watch:on:') || data.startsWith('otc:w:')
         ? 'Автопрогноз до ближайшей минуты входа включён!'
         : data === 'watch:off'
         ? 'Автопрогноз остановлен'
@@ -4231,12 +4908,123 @@ function startTelegramBotPoller() {
           scheduleSaveTgChatStates();
           await handleAnalysisRequest(chatId, messageId, symbol, tf);
         }
+      } else if (data === 'menu:otc') {
+        getTgChatState(chatId).awaitingInput = null;
+        const menu = buildOtcMenuView(chatId);
+        await sendOrEdit(chatId, messageId, menu.text, menu.reply_markup);
+      } else if (data === 'otc:connect') {
+        const st = getTgChatState(chatId);
+        st.awaitingInput = 'pocket_ssid';
+        await sendOrEdit(
+          chatId,
+          messageId,
+          `🔑 <b>Подключение Pocket Option (SSID)</b>\n\n` +
+            `Отправьте следующим сообщением строку авторизации из DevTools (<b>F12 → Network → WS → Messages</b>) вида:\n` +
+            `<code>42["auth",{"session":"...","isDemo":1,"uid":...,"platform":2}]</code>\n\n` +
+            `<i>Сообщение со строкой будет сразу удалено из чата, а сам токен хранится только для загрузки OTC-свечей.\nДля отмены напишите «отмена».</i>`,
+          { inline_keyboard: [[{ text: '⬅️ Назад в OTC', callback_data: 'menu:otc' }]] }
+        );
+      } else if (data === 'otc:disconnect') {
+        const st = getTgChatState(chatId);
+        disconnectPocketSession(st.pocketOptionSsid);
+        st.pocketOptionSsid = null;
+        st.awaitingInput = null;
+        if (getPocketOtcInstrument(st.watch.symbol)) {
+          st.watch.enabled = false;
+        }
+        scheduleSaveTgChatStates();
+        const menu = buildOtcMenuView(chatId);
+        await sendOrEdit(chatId, messageId, `🗑 <b>SSID удалён.</b>\n\n${menu.text}`, menu.reply_markup);
+      } else if (data === 'otc:verify') {
+        const ssid = resolveChatPocketSsid(chatId);
+        if (!ssid) {
+          const menu = buildOtcMenuView(chatId);
+          await sendOrEdit(chatId, messageId, menu.text, menu.reply_markup);
+        } else {
+          try {
+            const info = await verifyPocketSsidConnection(ssid);
+            const menu = buildOtcMenuView(chatId, info);
+            await sendOrEdit(chatId, messageId, `✅ <b>Связь активна!</b>\n\n${menu.text}`, menu.reply_markup);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Ошибка подключения';
+            const menu = buildOtcMenuView(chatId);
+            await sendOrEdit(chatId, messageId, `⚠️ ${escapeTgHtml(msg)}\n\n${menu.text}`, menu.reply_markup);
+          }
+        }
+      } else if (data === 'otc:best') {
+        await handleOtcBestRequest(chatId, messageId);
+      } else if (data.startsWith('otc:tf:')) {
+        const tf = data.slice(7) as Timeframe;
+        if (ALLOWED_TIMEFRAMES.has(tf)) {
+          getTgChatState(chatId).otcTimeframe = tf;
+          scheduleSaveTgChatStates();
+          const menu = buildOtcMenuView(chatId);
+          await sendOrEdit(chatId, messageId, menu.text, menu.reply_markup);
+        }
+      } else if (data.startsWith('otc:cat:')) {
+        const cat = data.slice(8) as OtcCategory;
+        if (cat === 'otc_fx' || cat === 'otc_other') {
+          const title =
+            cat === 'otc_fx' ? '💱 Валютные пары OTC (Pocket Option)' : '🛢️ Сырьё, индексы и акции OTC';
+          await sendOrEdit(
+            chatId,
+            messageId,
+            `<b>${title}</b>\n\nВыберите OTC-актив:`,
+            buildOtcCategoryKeyboard(cat)
+          );
+        }
+      } else if (data.startsWith('otc:p:')) {
+        const idx = Number(data.slice(6));
+        const inst = Number.isInteger(idx) ? POCKET_OTC_INSTRUMENTS[idx] : undefined;
+        if (inst) {
+          await sendOrEdit(
+            chatId,
+            messageId,
+            `<b>⏱️ Выберите таймфрейм для ${escapeTgHtml(inst.label)}</b>`,
+            buildOtcTimeframesKeyboard(idx)
+          );
+        }
+      } else if (data.startsWith('otc:ana:')) {
+        const [, , idxRaw, tfRaw] = data.split(':');
+        const idx = Number(idxRaw);
+        const tf = tfRaw as Timeframe;
+        if (Number.isInteger(idx) && POCKET_OTC_INSTRUMENTS[idx] && ALLOWED_TIMEFRAMES.has(tf)) {
+          await handleOtcAnalysisRequest(chatId, messageId, idx, tf);
+        }
+      } else if (data.startsWith('otc:pic:')) {
+        const [, , idxRaw, tfRaw] = data.split(':');
+        const idx = Number(idxRaw);
+        const tf = tfRaw as Timeframe;
+        if (Number.isInteger(idx) && POCKET_OTC_INSTRUMENTS[idx] && ALLOWED_TIMEFRAMES.has(tf)) {
+          await handleOtcChartSnapshot(chatId, idx, tf);
+        }
+      } else if (data.startsWith('otc:w:')) {
+        const [, , idxRaw, tfRaw] = data.split(':');
+        const idx = Number(idxRaw);
+        const tf = tfRaw as Timeframe;
+        const inst = Number.isInteger(idx) ? POCKET_OTC_INSTRUMENTS[idx] : undefined;
+        if (inst && ALLOWED_TIMEFRAMES.has(tf)) {
+          const st = getTgChatState(chatId);
+          st.watch = {
+            enabled: true,
+            symbol: inst.symbol,
+            timeframe: tf,
+            lastNotifiedTargetTs: 0,
+          };
+          scheduleSaveTgChatStates();
+          await handleOtcAnalysisRequest(chatId, messageId, idx, tf);
+        }
       } else if (data === 'watch:off') {
         const st = getTgChatState(chatId);
         const { symbol, timeframe } = st.watch;
         st.watch.enabled = false;
         scheduleSaveTgChatStates();
-        await handleAnalysisRequest(chatId, messageId, symbol, timeframe);
+        const otcIdx = POCKET_OTC_INSTRUMENTS.findIndex((p) => p.symbol === symbol);
+        if (otcIdx >= 0) {
+          await handleOtcAnalysisRequest(chatId, messageId, otcIdx, timeframe);
+        } else {
+          await handleAnalysisRequest(chatId, messageId, symbol, timeframe);
+        }
       }
     }
   };
@@ -4260,13 +5048,24 @@ function startTelegramBotPoller() {
           st.watch.lastNotifiedTargetTs = nextStart;
           (async () => {
             try {
-              const { formatted, market, enriched } = await analyzePairForOutput(
-                st.watch.symbol,
-                tf,
-                st.network,
-                st.input.stopLossPct / 100,
-                st.input.takeProfitPct / 100
-              );
+              const otcIdx = POCKET_OTC_INSTRUMENTS.findIndex((p) => p.symbol === st.watch.symbol);
+              const isOtc = otcIdx >= 0;
+              const analysisResult = isOtc
+                ? await analyzeOtcPairForOutput(
+                    chatId,
+                    st.watch.symbol,
+                    tf,
+                    st.input.stopLossPct / 100,
+                    st.input.takeProfitPct / 100
+                  )
+                : await analyzePairForOutput(
+                    st.watch.symbol,
+                    tf,
+                    st.network,
+                    st.input.stopLossPct / 100,
+                    st.input.takeProfitPct / 100
+                  );
+              const { formatted, market, enriched } = analysisResult;
               const secsLeft = Math.max(1, Math.ceil((nextStart - Date.now()) / 1000));
               const sourceNote = formatMarketOriginLabel(market.source);
               const alertHeader = isMinuteAligned
@@ -4276,17 +5075,15 @@ function startTelegramBotPoller() {
                 `${alertHeader}\n\n` +
                 `${formatted.telegramText}\n\n` +
                 `<i>Источник: ${escapeTgHtml(sourceNote)} · Автопрогноз перед входом</i>`;
-              await sendOrEdit(
-                chatId,
-                undefined,
-                alertText,
-                buildAnalysisInlineKeyboard(
-                  st.watch.symbol,
-                  tf,
-                  true,
-                  st.trackedTrades.find((t) => t.symbol === st.watch.symbol)
-                )
-              );
+              const replyMarkup = isOtc
+                ? buildOtcAnalysisKeyboard(otcIdx, st.watch.symbol, tf, true)
+                : buildAnalysisInlineKeyboard(
+                    st.watch.symbol,
+                    tf,
+                    true,
+                    st.trackedTrades.find((t) => t.symbol === st.watch.symbol)
+                  );
+              await sendOrEdit(chatId, undefined, alertText, replyMarkup);
               if (st.sendChartScreenshots && formatted.verdict !== 'NEUTRAL') {
                 const png = renderTradeChartPng({
                   symbol: st.watch.symbol,
@@ -4379,7 +5176,7 @@ function startTelegramBotPoller() {
         const res = await tgApiCall<
           Array<{
             update_id: number;
-            message?: { chat: { id: number }; text?: string };
+            message?: { chat: { id: number }; message_id?: number; text?: string };
             callback_query?: {
               id: string;
               from?: { id: number };

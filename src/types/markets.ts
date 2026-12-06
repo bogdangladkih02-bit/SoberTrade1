@@ -7,7 +7,8 @@ export type MarketDataOrigin =
   | 'binance-testnet'
   | 'bybit-spot'
   | 'bybit-linear'
-  | 'yahoo';
+  | 'yahoo'
+  | 'pocket-option';
 
 export interface MarketInstrument {
   symbol: string;

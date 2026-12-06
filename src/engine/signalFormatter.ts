@@ -1,4 +1,5 @@
 import { getInstrument } from '../types/markets.ts';
+import { getPocketOtcInstrument } from './pocketOptionClient.ts';
 import type {
   CandleTiming,
   IndicatorSnapshot,
@@ -47,8 +48,10 @@ export const TIMEFRAME_LABELS: Record<Timeframe, string> = {
 export function formatPrice(value: number, symbol?: string): string {
   if (!Number.isFinite(value) || value <= 0) return '—';
   const inst = symbol ? getInstrument(symbol) : undefined;
-  if (inst?.priceDecimals !== undefined) {
-    return value.toFixed(inst.priceDecimals);
+  const otcInst = !inst && symbol ? getPocketOtcInstrument(symbol) : undefined;
+  const dec = inst?.priceDecimals ?? otcInst?.priceDecimals;
+  if (dec !== undefined) {
+    return value.toFixed(dec);
   }
   if (value >= 1000) {
     return value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -212,8 +215,13 @@ export function buildFormattedSignal(params: {
       : '  • Явных сигналов на снижение сейчас нет';
 
   const inst = getInstrument(symbol);
-  const quoteUnit = inst?.quoteUnit ?? 'USDT';
-  const titleWithLabel = inst && inst.category !== 'crypto' ? `${symbol} (${inst.label})` : symbol;
+  const otcInst = !inst ? getPocketOtcInstrument(symbol) : undefined;
+  const quoteUnit = inst?.quoteUnit ?? otcInst?.quoteUnit ?? 'USDT';
+  const titleWithLabel = otcInst
+    ? `${otcInst.label} (${symbol})`
+    : inst && inst.category !== 'crypto'
+    ? `${symbol} (${inst.label})`
+    : symbol;
 
   const indLine =
     indicators.ema9 !== null && indicators.ema21 !== null && indicators.rsi14 !== null
