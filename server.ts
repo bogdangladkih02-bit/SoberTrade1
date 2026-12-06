@@ -2641,10 +2641,13 @@ function buildSettingsView(chatId: string) {
       ],
       [
         { text: '🎯 Автовыбор сейчас', callback_data: 'menu:best' },
-        { text: '⚙️ Выбрать пары', callback_data: 'idl:pairs' },
+        { text: '⚡ OTC (Pocket Option)', callback_data: 'menu:otc' },
       ],
       [
+        { text: '⚙️ Выбрать пары', callback_data: 'idl:pairs' },
         { text: '📡 Рассылка', callback_data: 'menu:ideal' },
+      ],
+      [
         { text: '🧮 Калькулятор', callback_data: 'menu:calc' },
         { text: '⬅️ Меню', callback_data: 'menu:home' },
       ],
@@ -2833,6 +2836,7 @@ function buildPairsKeyboard() {
   const nFx = getInstrumentsByCategory('fx').length;
   const nComm = getInstrumentsByCategory('commodities').length;
   const nStocks = getInstrumentsByCategory('stocks').length;
+  const nOtc = POCKET_OTC_INSTRUMENTS.length;
   return {
     inline_keyboard: [
       [
@@ -2843,6 +2847,7 @@ function buildPairsKeyboard() {
         { text: `🛢️ Металлы и сырьё (${nComm})`, callback_data: 'cat:commodities' },
         { text: `📈 Акции и ETF (${nStocks})`, callback_data: 'cat:stocks' },
       ],
+      [{ text: `⚡ OTC Трейдинг Pocket Option (${nOtc})`, callback_data: 'menu:otc' }],
       [{ text: '⬅️ Главное меню', callback_data: 'menu:home' }],
     ],
   };
@@ -4310,7 +4315,10 @@ function startTelegramBotPoller() {
       }
 
       const stForInput = getTgChatState(chatId);
-      if (stForInput.awaitingInput === 'pocket_ssid') {
+      const directSsid =
+        stForInput.awaitingInput === 'pocket_ssid' ||
+        (rawText.includes('"session"') && parsePocketSsid(rawText) !== null);
+      if (directSsid) {
         // Delete user's token message immediately from chat history when permitted
         if (upd.message.message_id) {
           tgApiCall(token, 'deleteMessage', {
@@ -5163,6 +5171,18 @@ function startTelegramBotPoller() {
       const wh = await tgApiCall<{ url?: string }>(token, 'getWebhookInfo');
       tgPollerDiag.webhookUrl = wh.result?.url || '';
       await tgApiCall(token, 'deleteWebhook', { drop_pending_updates: false });
+      await tgApiCall(token, 'setMyCommands', {
+        commands: [
+          { command: 'start', description: 'Главное меню Sober Trade' },
+          { command: 'otc', description: 'OTC Трейдинг (Pocket Option)' },
+          { command: 'best', description: 'Автовыбор лучшей сделки' },
+          { command: 'calc', description: 'Калькулятор баланса ($10+)' },
+          { command: 'backtest', description: 'Тест стратегии за 3–6 мес' },
+          { command: 'ideal', description: 'Рассылка идеальных сигналов' },
+          { command: 'trades', description: 'Активные сделки' },
+          { command: 'settings', description: 'Настройки бота' },
+        ],
+      }).catch(() => {});
       console.log('Telegram bot polling started for Sober Trade');
     } catch {
       // Continue into polling loop
@@ -5269,7 +5289,13 @@ async function startServer() {
   startTelegramBotPoller();
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      service: 'Sober Trade',
+      otcSupported: true,
+      instrumentsCount: ALL_MARKET_SYMBOLS.length,
+      otcInstrumentsCount: POCKET_OTC_INSTRUMENTS.length,
+    });
   });
 
   app.get('/api/telegram/diag', (_req, res) => {
